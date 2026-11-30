@@ -161,4 +161,127 @@ describe("MarkdownPreview", () => {
       expect(markup).toContain('href="file:///D:/docs/%E7%AC%94%E8%AE%B0.md"');
     }
   });
+
+  // remark-breaks：单个换行渲染为可见的 <br>（默认与 HTML 两条管线都要覆盖）
+  test("renders a single newline as a line break", () => {
+    for (const renderHtml of [false, true]) {
+      const markup = renderToStaticMarkup(
+        <MarkdownPreview content={"first line\nsecond line"} renderHtml={renderHtml} />,
+      );
+
+      expect(markup).toMatch(/first line<br\/>\s*second line/);
+      expect(markup.match(/<br/g)).toHaveLength(1);
+    }
+  });
+
+  test("renders single newlines inside list items and blockquotes as line breaks", () => {
+    for (const renderHtml of [false, true]) {
+      const markup = renderToStaticMarkup(
+        <MarkdownPreview
+          content={"- 列表第一行\n  列表第二行\n\n> 引用第一行\n> 引用第二行"}
+          renderHtml={renderHtml}
+        />,
+      );
+
+      expect(markup).toMatch(/列表第一行<br\/>\s*列表第二行/);
+      expect(markup).toMatch(/引用第一行<br\/>\s*引用第二行/);
+      // 列表与引用块之间的那个空行保留为一个空行段落
+      expect(markup.match(/<br/g)).toHaveLength(3);
+    }
+  });
+
+  // remarkBlankLines：按源码行距插入只含 <br> 的段落。first 与 second 之间 2 个空行 → 2，
+  // second 与引用块之间 1 个空行 → 1，引用块内两段之间 1 个空行 → 1，合计 4。
+  test("preserves blank lines between paragraphs and inside blockquotes", () => {
+    for (const renderHtml of [false, true]) {
+      const markup = renderToStaticMarkup(
+        <MarkdownPreview
+          content={"first\n\n\nsecond\n\n> 引用第一行\n>\n> 引用第二行"}
+          renderHtml={renderHtml}
+        />,
+      );
+
+      expect(markup.match(/<br/g)).toHaveLength(4);
+      expect(markup).toMatch(/first<\/p>\s*<p[^>]*>\s*<br\/>\s*<br\/>\s*<\/p>\s*<p[^>]*>second/);
+      expect(markup).toMatch(/second<\/p>\s*<p[^>]*>\s*<br\/>\s*<\/p>\s*<blockquote/);
+      expect(markup).toMatch(/引用第一行<\/p>\s*<p[^>]*>\s*<br\/>\s*<\/p>\s*<p[^>]*>引用第二行/);
+    }
+  });
+
+  test("preserves blank lines inside loose list items without splitting the list", () => {
+    for (const renderHtml of [false, true]) {
+      const markup = renderToStaticMarkup(
+        <MarkdownPreview content={"- 第一段\n\n  第二段\n\n- 另一项"} renderHtml={renderHtml} />,
+      );
+
+      expect(markup).toMatch(
+        /<li[^>]*>\s*<p[^>]*>第一段<\/p>\s*<p[^>]*>\s*<br\/>\s*<\/p>\s*<p[^>]*>第二段/,
+      );
+      // 列表项之间的空行只是列表的分隔，不插入空行段落
+      expect(markup).toMatch(/<\/li>\s*<li[^>]*>\s*<p[^>]*>另一项/);
+    }
+  });
+
+  // remarkAlerts 会吃掉 [!TYPE] 后的换行，并在标记独占一段时移除该段：
+  // 紧跟标记的空行不应留下多余的空行段落，而标题与正文之间的空行仍需保留。
+  test("keeps blank-line preservation consistent inside alert blockquotes", () => {
+    for (const renderHtml of [false, true]) {
+      const markup = renderToStaticMarkup(
+        <MarkdownPreview
+          content={"> [!NOTE]\n> 标题\n>\n> 正文\n\n> [!TIP]\n>\n> 只有正文"}
+          renderHtml={renderHtml}
+        />,
+      );
+
+      expect(markup).toMatch(
+        /markdown-alert-title">.*?<\/p>\s*<p[^>]*>标题<\/p>\s*<p[^>]*>\s*<br\/>\s*<\/p>\s*<p[^>]*>正文/,
+      );
+      expect(markup).toMatch(/markdown-alert-title">.*?<\/p>\s*<p[^>]*>只有正文/);
+      // 两个引用块之间的空行照常保留
+      expect(markup).toMatch(/<\/div>\s*<p[^>]*>\s*<br\/>\s*<\/p>\s*<div class="markdown-alert/);
+      expect(markup.match(/<br/g)).toHaveLength(2);
+    }
+  });
+
+  // 围栏代码是一个整体节点：内部空行属于代码内容，不会被当成段落空行拆开
+  test("keeps blank lines inside a code block as code", () => {
+    for (const renderHtml of [false, true]) {
+      const markup = renderToStaticMarkup(
+        <MarkdownPreview
+          content={"```text\nline 1\n\nline 2\n\n\nline 3\n```"}
+          renderHtml={renderHtml}
+        />,
+      );
+
+      expect(markup).toMatch(/<pre[^>]*><code[^>]*>line 1\n\nline 2\n\n\nline 3\n*<\/code><\/pre>/);
+      expect(markup).not.toContain("<br");
+    }
+  });
+
+  test("keeps the code block intact when blank lines surround the fence", () => {
+    for (const renderHtml of [false, true]) {
+      const markup = renderToStaticMarkup(
+        <MarkdownPreview
+          content={"before\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\nafter"}
+          renderHtml={renderHtml}
+        />,
+      );
+
+      // 围栏前后的空行各生成一个空行段落，且都在代码块容器之外
+      expect(markup).toMatch(
+        /before<\/p>\s*<p[^>]*>\s*<br\/>\s*<\/p>\s*<div class="markdown-code-block/,
+      );
+      expect(markup).toMatch(/<\/div>\s*<p[^>]*>\s*<br\/>\s*<\/p>\s*<p[^>]*>after<\/p>/);
+      expect(markup.match(/<br/g)).toHaveLength(2);
+
+      // 代码内容（含空行）原样留在 pre/code 里，工具栏仍在 pre 之后
+      const preStart = markup.indexOf("<pre");
+      const preEnd = markup.indexOf("</pre>");
+      expect(markup.slice(preStart, preEnd)).toContain("const a = 1;\n\nconst b = 2;");
+      expect(markup.slice(preStart, preEnd)).not.toContain("<br");
+      const toolbarIndex = markup.indexOf("cm-md-code-toolbar");
+      expect(toolbarIndex).toBeGreaterThan(preEnd);
+      expect(toolbarIndex).toBeLessThan(markup.indexOf("</div>"));
+    }
+  });
 });
