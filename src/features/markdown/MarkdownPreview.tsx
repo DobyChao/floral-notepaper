@@ -3,6 +3,7 @@ import type { InputHTMLAttributes } from "react";
 import { useTranslation } from "react-i18next";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkBreaks from "remark-breaks";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
@@ -13,6 +14,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import type { Components, ExtraProps } from "react-markdown";
 import "katex/dist/katex.min.css";
 import remarkAlerts from "./remarkAlerts";
+import remarkBlankLines from "./remarkBlankLines";
 import rehypeHighlight from "./rehypeHighlight";
 import rehypeTaskLists from "./rehypeTaskLists";
 import { resolveMarkdownImageSrc } from "./imageSrc";
@@ -196,9 +198,14 @@ const TaskListContext = createContext<((offset: number, checked: boolean) => voi
 
 // singleTilde: false — only ~~text~~ is strikethrough; a lone ~ stays literal so
 // numeric ranges like "0.2~3 μm" aren't mis-parsed as GFM strikethrough.
-const remarkPlugins = [[remarkGfm, { singleTilde: false }], remarkMath, remarkAlerts] as Parameters<
-  typeof Markdown
->[0]["remarkPlugins"];
+// remarkBreaks：单个换行渲染为 <br>；remarkBlankLines：按源码行距保留空行段落。
+const remarkPlugins = [
+  [remarkGfm, { singleTilde: false }],
+  remarkMath,
+  remarkAlerts,
+  remarkBreaks,
+  remarkBlankLines,
+] as Parameters<typeof Markdown>[0]["remarkPlugins"];
 const sanitizeSchema = {
   ...defaultSchema,
   tagNames: [...(defaultSchema.tagNames ?? []), "mark", "center", "font", "u", "abbr"],
