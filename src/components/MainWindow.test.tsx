@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { EditorView } from "@codemirror/view";
+import { StateEffect } from "@codemirror/state";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { NoteMetadata } from "../features/notes/types";
 import type { AppConfig } from "../features/settings/types";
 import { ContextMenuProvider } from "./ContextMenu";
 import { MainWindow } from "./MainWindow";
+import * as ToastModule from "./Toast";
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 
@@ -179,6 +182,8 @@ beforeEach(async () => {
         return { status: "idle", latestVersion: null };
       case "images_get_base_dir":
         return null;
+      case "images_save":
+        return "images/a1/photo.png";
       default:
         return null;
     }
@@ -531,5 +536,175 @@ describe("font zoom and shortcut recording alongside the keyboard navigation", (
     // 录制结束后，Esc 才关闭设置面板
     key(document.activeElement!, "Escape");
     await until(() => panel() === null, 1000);
+  });
+});
+
+describe("toolbar insert local image", () => {
+  const imageButton = () => container.querySelector<HTMLButtonElement>('button[title="插入图片"]');
+  const fileInput = () => container.querySelector<HTMLInputElement>('input[type="file"]');
+  const editor = () => container.querySelector<HTMLTextAreaElement>("textarea")!;
+  const saveCalls = () => tauri.invoke.mock.calls.filter(([command]) => command === "images_save");
+
+  /** 等某个条件成立（异步的 arrayBuffer / images_save 返回之后状态才会落地） */
+  async function until(condition: () => boolean, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition() && Date.now() < deadline) await settle(10);
+    if (!condition()) throw new Error("condition not met in time");
+  }
+
+  // jsdom 没有 document.execCommand：模拟 insertText 在选区处替换文本并把光标放到末尾
+  function stubInsertText() {
+    const original = Object.getOwnPropertyDescriptor(document, "execCommand");
+    const execCommand = vi.fn((_command: string, _showUI: boolean, text?: string) => {
+      const textarea = document.activeElement;
+      if (!(textarea instanceof HTMLTextAreaElement) || text === undefined) return false;
+      const { selectionStart, selectionEnd, value } = textarea;
+      textarea.value = value.slice(0, selectionStart) + text + value.slice(selectionEnd);
+      const cursor = selectionStart + text.length;
+      textarea.setSelectionRange(cursor, cursor);
+      return true;
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      writable: true,
+      value: execCommand,
+    });
+    return () => {
+      if (original) Object.defineProperty(document, "execCommand", original);
+      else delete (document as { execCommand?: unknown }).execCommand;
+    };
+  }
+
+  // jsdom 的 File 没有 arrayBuffer()：按 handler 用到的字段造一个最简文件对象
+  function pickFile(
+    file: {
+      name: string;
+      type: string;
+      size: number;
+      arrayBuffer: () => Promise<ArrayBuffer>;
+    } | null,
+  ) {
+    const input = fileInput()!;
+    Object.defineProperty(input, "files", { configurable: true, value: file ? [file] : [] });
+    act(() => input.dispatchEvent(new Event("change", { bubbles: true })));
+  }
+
+  test("the button shares one hidden file input and does not steal focus", () => {
+    const input = fileInput()!;
+    expect(container.querySelectorAll('input[type="file"]')).toHaveLength(1);
+    expect(input.accept).toBe("image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml");
+    expect(input.className).toContain("hidden");
+
+    const mouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    act(() => imageButton()!.dispatchEvent(mouseDown));
+    expect(mouseDown.defaultPrevented).toBe(true);
+
+    const click = vi.spyOn(input, "click");
+    act(() => imageButton()!.click());
+    expect(click).toHaveBeenCalledTimes(1);
+  });
+
+  test("picking an image saves its bytes into the note and inserts markdown at the cursor", async () => {
+    const restore = stubInsertText();
+    try {
+      const textarea = editor();
+      expect(textarea.value).toBe("归档 1 的正文");
+      act(() => {
+        textarea.focus();
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      });
+      const bytes = new Uint8Array([137, 80, 78, 71]);
+      pickFile({
+        name: "photo.png",
+        type: "image/png",
+        size: bytes.byteLength,
+        arrayBuffer: async () => bytes.buffer,
+      });
+      await until(() => saveCalls().length === 1);
+      await settle();
+
+      // 直接传 Uint8Array（不是数字数组），元数据走 headers
+      const [[command, payload, options]] = saveCalls();
+      expect(command).toBe("images_save");
+      expect(payload).toBeInstanceOf(Uint8Array);
+      expect(Array.from(payload as Uint8Array)).toEqual([137, 80, 78, 71]);
+      expect(options).toEqual({ headers: { "x-note-id": "a1", "x-image-ext": "png" } });
+
+      expect(textarea.value).toBe("归档 1 的正文\n![](images/a1/photo.png)\n");
+      expect(container.textContent).toContain("未保存");
+      expect(fileInput()!.value).toBe("");
+    } finally {
+      restore();
+    }
+  });
+
+  test("in the live view the markdown is written into the CodeMirror document", async () => {
+    // 切到即时视图：CodeMirror 挂载、textarea 不再存在，工具栏仍是同一个按钮
+    const liveTab = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent === "即时",
+    )!;
+    act(() => liveTab.click());
+    await until(() => container.querySelector(".cm-content") !== null);
+    await settle();
+    expect(container.querySelector("textarea")).toBeNull();
+    expect(imageButton()).not.toBeNull();
+
+    const view = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-content")!)!;
+    expect(view.state.doc.toString()).toBe("归档 1 的正文");
+    // 只看插入那一笔事务落下的光标：之后 CM 还会按 DOM 选区自行回写一笔 select，
+    // 无布局的 jsdom 里那个位置不可靠（所有 Live 工具栏动作都走同一机制）
+    let insertedHead = -1;
+    view.dispatch({
+      effects: StateEffect.appendConfig.of(
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) insertedHead = update.state.selection.main.head;
+        }),
+      ),
+    });
+
+    // 光标停在文档开头：不补前置换行，由 updateListener → onChange 标脏
+    const bytes = new Uint8Array([137, 80, 78, 71]);
+    pickFile({
+      name: "photo.png",
+      type: "image/png",
+      size: bytes.byteLength,
+      arrayBuffer: async () => bytes.buffer,
+    });
+    await until(() => saveCalls().length === 1);
+    await until(() => view.state.doc.toString().includes("![](images/a1/photo.png)"));
+    expect(view.state.doc.toString()).toBe("![](images/a1/photo.png)\n归档 1 的正文");
+    expect(insertedHead).toBe("![](images/a1/photo.png)\n".length);
+    expect(container.textContent).toContain("未保存");
+  });
+
+  test("cancelling the picker or choosing a non-image inserts nothing", async () => {
+    const restore = stubInsertText();
+    const toast = vi.spyOn(ToastModule, "showToast");
+    try {
+      tauri.invoke.mockClear();
+      const before = editor().value;
+
+      pickFile(null);
+      await settle();
+      expect(saveCalls()).toHaveLength(0);
+      expect(editor().value).toBe(before);
+      expect(toast).not.toHaveBeenCalled();
+
+      pickFile({
+        name: "note.txt",
+        type: "text/plain",
+        size: 3,
+        arrayBuffer: async () => new ArrayBuffer(3),
+      });
+      await until(() => toast.mock.calls.length > 0);
+      await settle();
+      expect(toast).toHaveBeenCalledWith("不支持的图片格式");
+      expect(saveCalls()).toHaveLength(0);
+      expect(editor().value).toBe(before);
+      expect(fileInput()!.value).toBe("");
+    } finally {
+      toast.mockRestore();
+      restore();
+    }
   });
 });

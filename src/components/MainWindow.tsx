@@ -8,7 +8,7 @@ import {
   Suspense,
   lazy,
 } from "react";
-import type { MouseEvent } from "react";
+import type { ChangeEvent, MouseEvent } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -87,8 +87,17 @@ import {
   saveExternalFile,
   updateNote,
 } from "../features/notes/api";
-import { cleanUnusedImages, saveImageFromPath } from "../features/images/api";
-import { useImagePaste, insertTextAtCursor } from "../features/images/useImagePaste";
+import { cleanUnusedImages, saveImage, saveImageFromPath } from "../features/images/api";
+import {
+  imageExtensionFromFile,
+  insertMarkdownAtSelection,
+  markdownImageText,
+} from "../features/images/insertImage";
+import {
+  MAX_IMAGE_SIZE,
+  insertTextAtCursor,
+  useImagePaste,
+} from "../features/images/useImagePaste";
 import { useImageBaseDir } from "../features/images/useImageBaseDir";
 import type { ExternalFile, Note, NoteMetadata } from "../features/notes/types";
 import {
@@ -483,6 +492,8 @@ export function MainWindow({
   const { popupRef: categoryMenuRef, popupPosition: categoryMenuPosition } =
     useViewportPopupPosition(categoryMenu, categoryMenuConfirmDelete);
   const contentRef = useRef<HTMLTextAreaElement>(null);
+  // 工具栏「插入图片」用的隐藏文件选择器：组件里只放一份，编辑/分栏与即时视图共用
+  const localImageInputRef = useRef<HTMLInputElement>(null);
   // 即时视图的 CodeMirror 实例句柄：工具栏格式动作改写到 CM 而非 textarea
   const liveEditorRef = useRef<LiveEditorHandle>(null);
   const windowLabelRef = useRef("main");
@@ -636,7 +647,7 @@ export function MainWindow({
     [t],
   );
   // 编辑/分栏（textarea）与即时（CodeMirror）共用同一排工具栏按钮，
-  // 只由 runAction 决定动作落到哪种编辑器上
+  // 只由 runAction 决定动作落到哪种编辑器上；「插入图片」则由 handler 自行判断
   const renderToolbar = (runAction: (action: FormatAction) => void) => (
     <div className="flex items-center gap-0.5 shrink-0">
       {toolbarButtons.map((button) => (
@@ -650,6 +661,16 @@ export function MainWindow({
           {button.label}
         </button>
       ))}
+      <button
+        type="button"
+        title={t("main.toolbar.image", { defaultValue: "插入图片" })}
+        disabled={!selectedId || isExternal}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => localImageInputRef.current?.click()}
+        className="w-6 h-6 flex items-center justify-center rounded text-[11px] text-ink-ghost hover:text-ink-faint hover:bg-paper-warm disabled:opacity-40 disabled:hover:bg-transparent transition-all cursor-pointer disabled:cursor-not-allowed"
+      >
+        🖼
+      </button>
     </div>
   );
   const viewModeOptions = useMemo(
@@ -1932,6 +1953,57 @@ export function MainWindow({
     onError: showToast,
     t,
   });
+
+  // 工具栏「插入图片」：把选中的文件存进当前笔记的图片目录，再在光标处插入 ![](...)。
+  // 即时视图（CodeMirror 已挂载）整篇替换写入 CM，onChange 负责 setContent + markDirty；
+  // 编辑/分栏走 textarea 的 insertTextAtCursor，保留浏览器的撤销栈
+  const handleInsertLocalImage = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // 先清空 value：取消选择时不会留下任何内容，重选同一文件也能再次触发 change
+    event.target.value = "";
+    if (!file || isExternal) return;
+
+    try {
+      const ext = imageExtensionFromFile(file);
+      if (!ext) {
+        showToast(t("errors.unsupportedImageFormat", { defaultValue: "不支持的图片格式" }));
+        return;
+      }
+      if (file.size > MAX_IMAGE_SIZE) {
+        showToast(t("errors.imageTooLarge", { defaultValue: "图片文件过大（上限 20 MB）" }));
+        return;
+      }
+
+      const resolvedId = selectedId ?? (await ensureNoteSaved());
+      if (!resolvedId) return;
+
+      const buffer = await file.arrayBuffer();
+      const relativePath = await saveImage(resolvedId, new Uint8Array(buffer), ext);
+      const markdown = markdownImageText(relativePath);
+
+      const view = liveEditorRef.current?.view;
+      if (view) {
+        const { from, to } = view.state.selection.main;
+        const next = insertMarkdownAtSelection(view.state.doc.toString(), from, to, markdown);
+        view.focus();
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: next.value },
+          selection: { anchor: next.cursor },
+          scrollIntoView: true,
+        });
+        return;
+      }
+
+      const textarea = contentRef.current;
+      if (!textarea) return;
+      insertTextAtCursor(textarea, setContent, markdown);
+      markDirty();
+      // 文件对话框关掉后焦点未必已经回到编辑器，下一帧再聚焦一次
+      requestAnimationFrame(() => textarea.focus());
+    } catch (error) {
+      showToast(getErrorMessage(error));
+    }
+  };
 
   const handleCleanUnusedImages = async () => {
     if (!selectedId || isExternal) return;
@@ -3252,6 +3324,14 @@ export function MainWindow({
                 </div>
               ) : (
                 <>
+                  {/* 只放一份隐藏的文件选择器，编辑/分栏与即时视图的工具栏按钮共用 */}
+                  <input
+                    ref={localImageInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml"
+                    className="hidden"
+                    onChange={(event) => void handleInsertLocalImage(event)}
+                  />
                   {(viewMode === "edit" || viewMode === "split") && (
                     <div
                       className="flex flex-col min-h-0 shrink-0"
