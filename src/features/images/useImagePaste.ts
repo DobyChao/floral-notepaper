@@ -1,19 +1,14 @@
 import { useCallback, useRef } from "react";
 import type { TFunction } from "i18next";
 import { saveImage } from "./api";
+import { imageExtensionFromFile, isImageMimeType } from "./insertImage";
 
-const MAX_IMAGE_SIZE = 20 * 1024 * 1024; // 20 MB
+// 粘贴/拖拽与工具栏「插入图片」共用的单文件上限
+export const MAX_IMAGE_SIZE = 20 * 1024 * 1024; // 20 MB
 
-const MIME_TO_EXT: Record<string, string> = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/bmp": "bmp",
-  "image/svg+xml": "svg",
-};
-
-const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"]);
+// 扩展名识别的实现已抽到 insertImage.ts（工具栏插入本地图片也要用）；
+// 这里继续 re-export，既有的 import 与行为保持不变
+export { imageExtensionFromFile } from "./insertImage";
 
 interface UseImagePasteOptions {
   noteId: string | null;
@@ -39,14 +34,6 @@ async function processImageFile(file: File, noteId: string, t?: TFunction): Prom
 
   const buffer = await file.arrayBuffer();
   return saveImage(noteId, new Uint8Array(buffer), ext);
-}
-
-export function imageExtensionFromFile(file: Pick<File, "name" | "type">): string | null {
-  const mimeExt = MIME_TO_EXT[file.type];
-  if (mimeExt) return mimeExt;
-
-  const extension = file.name.split(".").pop()?.toLowerCase();
-  return extension && IMAGE_EXTENSIONS.has(extension) ? extension : null;
 }
 
 function isImageFile(file: Pick<File, "name" | "type">): boolean {
@@ -172,7 +159,7 @@ export function useImagePaste({
         Array.from(event.dataTransfer.items).some((item) => {
           if (item.kind !== "file") return false;
           const file = item.getAsFile();
-          return file ? isImageFile(file) : item.type in MIME_TO_EXT;
+          return file ? isImageFile(file) : isImageMimeType(item.type);
         }) || Array.from(event.dataTransfer.files).some(isImageFile);
       if (hasImage) {
         event.preventDefault();
