@@ -11,10 +11,18 @@ import { MainWindow } from "./MainWindow";
 import * as ToastModule from "./Toast";
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+const dialog = vi.hoisted(() => ({ confirm: vi.fn() }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: tauri.invoke,
   convertFileSrc: (path: string) => path,
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  confirm: dialog.confirm,
+  open: vi.fn(),
+  save: vi.fn(),
+  message: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
@@ -705,6 +713,140 @@ describe("toolbar insert local image", () => {
     } finally {
       toast.mockRestore();
       restore();
+    }
+  });
+});
+
+describe("deleting a note stored on a WSL path", () => {
+  // 后端在 WSL 路径回收站失败时返回的结构化错误
+  const wslTrashError = {
+    code: "wslTrashUnavailable",
+    message:
+      "Windows 回收站无法处理 WSL 路径。请确认后使用永久删除，或先把笔记移到 Windows 文件夹。",
+    details: {
+      path: "\\\\wsl.localhost\\Ubuntu-22.04\\home\\me\\notes\\a1.md",
+      trashError: "移入回收站失败: Windows Shell 错误 0x00000071",
+    },
+  };
+  const callsTo = (command: string) => tauri.invoke.mock.calls.filter(([name]) => name === command);
+
+  /** notes_delete 按回调结果失败（返回 undefined 表示成功），其余命令沿用 beforeEach 里的默认实现 */
+  function stubDelete(fail: (args?: Record<string, unknown>) => unknown) {
+    const defaultInvoke = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "notes_delete") {
+        const error = fail(args);
+        if (error !== undefined) throw error;
+      }
+      return defaultInvoke(command, args);
+    });
+  }
+
+  /** 工具栏「删除笔记」→ 行内确认「删除」；确认按钮先播 150ms 退场动画才真正发起删除 */
+  async function confirmToolbarDelete() {
+    act(() => container.querySelector<HTMLButtonElement>('button[title="删除笔记"]')!.click());
+    const inlineConfirm = container.querySelector<HTMLElement>(".animate-delete-confirm")!;
+    const deleteButton = Array.from(inlineConfirm.querySelectorAll("button")).find(
+      (button) => button.textContent === "删除",
+    )!;
+    act(() => deleteButton.click());
+    await settle(250);
+    await settle();
+  }
+
+  beforeEach(() => {
+    tauri.invoke.mockClear();
+    dialog.confirm.mockReset();
+    dialog.confirm.mockResolvedValue(false);
+  });
+
+  test("a regular delete goes to the trash without any dialog", async () => {
+    const toast = vi.spyOn(ToastModule, "showToast");
+    try {
+      await confirmToolbarDelete();
+
+      expect(callsTo("notes_delete")).toEqual([["notes_delete", { id: "a1" }]]);
+      expect(callsTo("notes_list")).toHaveLength(1); // 删除后刷新列表
+      expect(dialog.confirm).not.toHaveBeenCalled();
+      expect(toast).not.toHaveBeenCalled();
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  test("asks before permanently deleting, then re-invokes with the permanent flag", async () => {
+    stubDelete((args) => (args?.permanent === true ? undefined : wslTrashError));
+    dialog.confirm.mockResolvedValue(true);
+
+    await confirmToolbarDelete();
+
+    expect(dialog.confirm).toHaveBeenCalledTimes(1);
+    expect(dialog.confirm).toHaveBeenCalledWith(
+      "这篇笔记存储在 WSL 路径中，Windows 回收站不可用。要保留笔记，还是改为永久删除？",
+      { title: "回收站不可用", kind: "warning", okLabel: "永久删除", cancelLabel: "保留笔记" },
+    );
+    // 第一次不带 permanent 标志；只有用户明确选择「永久删除」后才带上标志重试
+    expect(callsTo("notes_delete")).toEqual([
+      ["notes_delete", { id: "a1" }],
+      ["notes_delete", { id: "a1", permanent: true }],
+    ]);
+    expect(callsTo("notes_list")).toHaveLength(1);
+  });
+
+  test("keeps the note untouched when the user chooses to keep it", async () => {
+    stubDelete(() => wslTrashError);
+    const toast = vi.spyOn(ToastModule, "showToast");
+    try {
+      await confirmToolbarDelete();
+
+      expect(dialog.confirm).toHaveBeenCalledTimes(1);
+      expect(callsTo("notes_delete")).toEqual([["notes_delete", { id: "a1" }]]);
+      expect(callsTo("notes_list")).toHaveLength(0);
+      expect(toast).not.toHaveBeenCalled();
+      expect(noteItems()).toHaveLength(5);
+      expect(container.querySelector("textarea")!.value).toBe("归档 1 的正文");
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  test("reports a failed permanent delete instead of retrying", async () => {
+    const permanentError = { code: "io", message: "拒绝访问。 (os error 5)" };
+    let attempts = 0;
+    stubDelete(() => {
+      attempts += 1;
+      return attempts === 1 ? wslTrashError : permanentError;
+    });
+    dialog.confirm.mockResolvedValue(true);
+    const toast = vi.spyOn(ToastModule, "showToast");
+    try {
+      await confirmToolbarDelete();
+
+      expect(dialog.confirm).toHaveBeenCalledTimes(1);
+      expect(callsTo("notes_delete")).toEqual([
+        ["notes_delete", { id: "a1" }],
+        ["notes_delete", { id: "a1", permanent: true }],
+      ]);
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith(permanentError.message);
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  test("shows the backend message without a dialog when the trash fails on a regular path", async () => {
+    stubDelete(() => ({ code: "trash", message: "移入回收站失败: Windows Shell 错误 0x00000071" }));
+    const toast = vi.spyOn(ToastModule, "showToast");
+    try {
+      await confirmToolbarDelete();
+
+      expect(dialog.confirm).not.toHaveBeenCalled();
+      expect(callsTo("notes_delete")).toEqual([["notes_delete", { id: "a1" }]]);
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(toast).toHaveBeenCalledWith("移入回收站失败: Windows Shell 错误 0x00000071");
+      expect(noteItems()).toHaveLength(5);
+    } finally {
+      toast.mockRestore();
     }
   });
 });

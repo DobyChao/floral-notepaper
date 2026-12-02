@@ -1,6 +1,73 @@
 import { i18n } from "../../locales";
-import { describe, expect, test } from "vitest";
-import { getErrorMessage } from "./api";
+import { invoke } from "@tauri-apps/api/core";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { deleteNote, getErrorMessage, isWslTrashUnavailableError } from "./api";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(),
+}));
+
+const mockedInvoke = vi.mocked(invoke);
+
+describe("notes api commands", () => {
+  beforeEach(() => {
+    mockedInvoke.mockReset();
+  });
+
+  test("deletes a note through the trash by default", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+
+    await deleteNote("note-1");
+
+    expect(invoke).toHaveBeenCalledWith("notes_delete", { id: "note-1" });
+  });
+
+  test("passes the permanent flag when permanent deletion is requested", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+
+    await deleteNote("note-1", { permanent: true });
+
+    expect(invoke).toHaveBeenCalledWith("notes_delete", { id: "note-1", permanent: true });
+  });
+
+  test("omits the permanent flag for a regular trash delete", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+
+    await deleteNote("note-1", { permanent: false });
+
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledWith("notes_delete", { id: "note-1" });
+  });
+});
+
+describe("notes api error helpers", () => {
+  test("detects WSL trash errors by backend code or name", () => {
+    expect(isWslTrashUnavailableError({ code: "wslTrashUnavailable" })).toBe(true);
+    expect(isWslTrashUnavailableError({ name: "wslTrashUnavailable" })).toBe(true);
+    expect(isWslTrashUnavailableError({ code: "noteNotFound" })).toBe(false);
+  });
+
+  test("does not mistake unrelated or unstructured errors for a WSL trash failure", () => {
+    expect(isWslTrashUnavailableError({ code: "trash", message: "移入回收站失败" })).toBe(false);
+    expect(isWslTrashUnavailableError({ code: "WslTrashUnavailable" })).toBe(false);
+    expect(isWslTrashUnavailableError("wslTrashUnavailable: 回收站不可用")).toBe(false);
+    expect(isWslTrashUnavailableError(new Error("wslTrashUnavailable"))).toBe(false);
+    expect(isWslTrashUnavailableError(null)).toBe(false);
+    expect(isWslTrashUnavailableError(undefined)).toBe(false);
+  });
+
+  test("surfaces the backend message of a WSL trash error verbatim", () => {
+    expect(
+      getErrorMessage({
+        code: "wslTrashUnavailable",
+        message:
+          "Windows 回收站无法处理 WSL 路径。请确认后使用永久删除，或先把笔记移到 Windows 文件夹。",
+      }),
+    ).toBe(
+      "Windows 回收站无法处理 WSL 路径。请确认后使用永久删除，或先把笔记移到 Windows 文件夹。",
+    );
+  });
+});
 
 describe("notes api error localization", () => {
   test("localizes structured backend errors with interpolation details", () => {
