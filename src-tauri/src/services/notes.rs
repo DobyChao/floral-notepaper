@@ -815,6 +815,15 @@ impl NoteStore {
     }
 
     pub fn update_note(&self, id: &str, request: SaveNoteRequest) -> Result<Note, AppError> {
+        self.update_note_with(id, request, recycle_path)
+    }
+
+    fn update_note_with(
+        &self,
+        id: &str,
+        request: SaveNoteRequest,
+        delete_stale_to_trash: impl FnOnce(&Path) -> Result<(), AppError>,
+    ) -> Result<Note, AppError> {
         self.ensure_storage()?;
         let mut metadata_file = self.load_metadata()?;
         let note = metadata_file
@@ -866,13 +875,26 @@ impl NoteStore {
         // from deleting the newly written file through its old spelling.
         if let Some(old_path) = replaced_path {
             if old_path.exists() && !paths_refer_to_same_entry(&old_path, &new_path) {
-                let _ = recycle_path(&old_path);
+                let _ = delete_note_file_with(
+                    &old_path,
+                    NoteFileDeleteMode::StaleRenameCleanup,
+                    delete_stale_to_trash,
+                );
             }
         }
         Ok(result)
     }
 
-    pub fn delete_note(&self, id: &str) -> Result<(), AppError> {
+    pub fn delete_note(&self, id: &str, permanent: bool) -> Result<(), AppError> {
+        self.delete_note_with(id, permanent, recycle_path)
+    }
+
+    fn delete_note_with(
+        &self,
+        id: &str,
+        permanent: bool,
+        delete_to_trash: impl FnOnce(&Path) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         self.ensure_storage()?;
         let mut metadata_file = self.load_metadata()?;
         let index = metadata_file
@@ -880,11 +902,16 @@ impl NoteStore {
             .iter()
             .position(|note| note.id == id)
             .ok_or_else(|| AppError::note_not_found(id))?;
-        let metadata = metadata_file.notes.remove(index);
+        let metadata = metadata_file.notes[index].clone();
         let path = self.note_path_in_category(&metadata.file_name, &metadata.category);
         if path.exists() {
-            recycle_path(&path)?;
+            delete_note_file_with(
+                &path,
+                NoteFileDeleteMode::Explicit { permanent },
+                delete_to_trash,
+            )?;
         }
+        metadata_file.notes.remove(index);
         self.save_metadata(&metadata_file)?;
         let _ = self.delete_note_images(id);
         Ok(())
@@ -1667,6 +1694,81 @@ fn is_markdown_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Copy)]
+enum NoteFileDeleteMode {
+    Explicit { permanent: bool },
+    StaleRenameCleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteFileTrashFailure {
+    RemoveFile,
+    WslTrashUnavailable,
+    TrashUnavailable,
+}
+
+fn classify_note_file_trash_failure(path: &Path, mode: NoteFileDeleteMode) -> NoteFileTrashFailure {
+    if matches!(mode, NoteFileDeleteMode::StaleRenameCleanup) && is_wsl_markdown_path(path) {
+        return NoteFileTrashFailure::RemoveFile;
+    }
+
+    if is_wsl_markdown_path(path) {
+        NoteFileTrashFailure::WslTrashUnavailable
+    } else {
+        NoteFileTrashFailure::TrashUnavailable
+    }
+}
+
+fn delete_note_file_with(
+    path: &Path,
+    mode: NoteFileDeleteMode,
+    delete_to_trash: impl FnOnce(&Path) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    if matches!(mode, NoteFileDeleteMode::Explicit { permanent: true }) {
+        fs::remove_file(path)?;
+        return Ok(());
+    }
+
+    // EN: Rename cleanup can remove stale WSL files because the new note was already written.
+    // ZH: 重命名清理可以直接删除旧 WSL 文件，因为新笔记已经写入完成。
+    let trash_failure = classify_note_file_trash_failure(path, mode);
+
+    match delete_to_trash(path) {
+        Ok(()) => Ok(()),
+        Err(_) if matches!(trash_failure, NoteFileTrashFailure::RemoveFile) => {
+            fs::remove_file(path)?;
+            Ok(())
+        }
+        Err(error) if matches!(trash_failure, NoteFileTrashFailure::WslTrashUnavailable) => Err(
+            AppError::new(
+                "wslTrashUnavailable",
+                "Windows 回收站无法处理 WSL 路径。请确认后使用永久删除，或先把笔记移到 Windows 文件夹。",
+            )
+            .with_detail("path", path.to_string_lossy())
+            .with_detail("trashError", error.message),
+        ),
+        // 普通路径的回收站失败原样透传：保留 code 与 details（path、windowsCode），
+        // 与改造前 `recycle_path(&path)?` 直接传播的行为一致
+        Err(error) => Err(error),
+    }
+}
+
+fn is_wsl_markdown_path(path: &Path) -> bool {
+    is_markdown_path(path) && is_windows_wsl_unc_path(path)
+}
+
+fn is_windows_wsl_unc_path(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    // 普通 UNC `\\wsl.localhost\...` 与 verbatim 形式 `\\?\UNC\wsl.localhost\...`
+    // （fs::canonicalize 的产物）都归一成 `server\share...` 再比对前缀。
+    // 前缀必须以分隔符结尾，`\\wsl.localhost-foo\share` 这类普通共享不会被误判
+    let unc_tail = normalized
+        .strip_prefix(r"\\?\unc\")
+        .or_else(|| normalized.strip_prefix(r"\\"))
+        .unwrap_or_default();
+    unc_tail.starts_with(r"wsl.localhost\") || unc_tail.starts_with(r"wsl$\")
+}
+
 fn imported_markdown_title(path: &Path, content: &str) -> String {
     let first_line = content.lines().next().unwrap_or_default();
     let first_line = first_line.trim_start_matches('\u{feff}').trim_start();
@@ -1782,7 +1884,7 @@ fn default_locale() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::PathBuf};
+    use std::{fs, path::{Path, PathBuf}};
 
     fn test_root(name: &str) -> PathBuf {
         let base = std::env::var_os("FLORAL_NOTEPAPER_TEST_TEMP_DIR")
@@ -1805,6 +1907,356 @@ mod tests {
         write_json_atomic(&store.config_path(), &store.default_config())
             .expect("seed isolated test config");
         store
+    }
+
+    #[test]
+    fn recognizes_windows_wsl_unc_note_paths() {
+        assert!(is_windows_wsl_unc_path(Path::new(
+            r"\\wsl.localhost\Ubuntu-22.04\home\me\notes\a.md"
+        )));
+        assert!(is_windows_wsl_unc_path(Path::new(
+            r"\\wsl$\Ubuntu-22.04\home\me\notes\a.md"
+        )));
+        assert!(!is_windows_wsl_unc_path(Path::new(
+            r"\\server\share\home\me\notes\a.md"
+        )));
+        assert!(!is_wsl_markdown_path(Path::new(
+            r"\\wsl.localhost\Ubuntu-22.04\home\me\notes\a.txt"
+        )));
+    }
+
+    #[test]
+    fn recognizes_wsl_unc_paths_with_any_case_separator_or_verbatim_prefix() {
+        for path in [
+            r"\\WSL.LOCALHOST\Ubuntu-22.04\home\me\notes\a.md",
+            r"\\Wsl$\Ubuntu-22.04\home\me\notes\a.md",
+            "//wsl.localhost/Ubuntu-22.04/home/me/notes/a.md",
+            // fs::canonicalize 产出的 verbatim UNC 形式
+            r"\\?\UNC\wsl.localhost\Ubuntu-22.04\home\me\notes\a.md",
+            r"\\?\unc\wsl$\Ubuntu-22.04\home\me\notes\a.md",
+            // 尾部分隔符不影响前缀判断
+            r"\\wsl.localhost\Ubuntu-22.04\home\me\notes\",
+        ] {
+            assert!(is_windows_wsl_unc_path(Path::new(path)), "{path}");
+        }
+        assert!(is_wsl_markdown_path(Path::new(
+            r"\\?\UNC\wsl.localhost\Ubuntu-22.04\home\me\notes\a.md"
+        )));
+
+        for path in [
+            // 主机名只前缀相似，不是 WSL
+            r"\\wsl.localhost-other\share\home\me\notes\a.md",
+            r"\\wsl$x\share\home\me\notes\a.md",
+            // 普通服务器上名为 wsl$ 的共享
+            r"\\server\wsl$\home\me\notes\a.md",
+            // verbatim 前缀不改变普通共享 / 本地盘的性质
+            r"\\?\UNC\server\share\home\me\notes\a.md",
+            r"\\?\C:\Users\me\notes\a.md",
+            r"C:\wsl.localhost\Ubuntu-22.04\home\me\notes\a.md",
+            "notes/wsl.localhost/a.md",
+        ] {
+            assert!(!is_windows_wsl_unc_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn classifies_regular_unc_share_as_plain_trash_failure() {
+        let share_note = Path::new(r"\\server\share\home\me\notes\a.md");
+        let verbatim_share_note = Path::new(r"\\?\UNC\server\share\home\me\notes\a.md");
+
+        for mode in [
+            NoteFileDeleteMode::Explicit { permanent: false },
+            NoteFileDeleteMode::StaleRenameCleanup,
+        ] {
+            assert_eq!(
+                classify_note_file_trash_failure(share_note, mode),
+                NoteFileTrashFailure::TrashUnavailable
+            );
+            assert_eq!(
+                classify_note_file_trash_failure(verbatim_share_note, mode),
+                NoteFileTrashFailure::TrashUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_wsl_trash_failures_without_touching_unc_share() {
+        let wsl_note = Path::new(r"\\wsl.localhost\Ubuntu-22.04\home\me\notes\a.md");
+        let local_note = Path::new("notes/a.md");
+
+        assert_eq!(
+            classify_note_file_trash_failure(
+                wsl_note,
+                NoteFileDeleteMode::Explicit { permanent: false }
+            ),
+            NoteFileTrashFailure::WslTrashUnavailable
+        );
+        assert_eq!(
+            classify_note_file_trash_failure(wsl_note, NoteFileDeleteMode::StaleRenameCleanup),
+            NoteFileTrashFailure::RemoveFile
+        );
+        assert_eq!(
+            classify_note_file_trash_failure(local_note, NoteFileDeleteMode::StaleRenameCleanup),
+            NoteFileTrashFailure::TrashUnavailable
+        );
+    }
+
+    #[test]
+    fn permanently_removes_note_file_when_permanent_is_requested() {
+        let root = test_root("permanent-delete");
+        let note_path = root.join("note.md");
+        fs::write(&note_path, "hello").expect("write note");
+
+        delete_note_file_with(
+            &note_path,
+            NoteFileDeleteMode::Explicit { permanent: true },
+            |_| -> Result<(), AppError> { panic!("trash should not be used for permanent delete") },
+        )
+        .expect("permanent delete removes note");
+
+        assert!(!note_path.exists());
+    }
+
+    #[test]
+    fn returns_trash_error_and_keeps_note_file_when_non_wsl_trash_fails() {
+        let root = test_root("trash-error-no-fallback");
+        let note_path = root.join("note.md");
+        fs::write(&note_path, "hello").expect("write note");
+        let trash_error = AppError::new("trash", "移入回收站失败: simulated trash failure")
+            .with_detail("windowsCode", "0x00000071");
+
+        let error = delete_note_file_with(
+            &note_path,
+            NoteFileDeleteMode::Explicit { permanent: false },
+            |_| Err(trash_error.clone()),
+        )
+        .expect_err("trash failure is returned");
+
+        // 原样透传：code / message / details 与 recycle_path 返回的完全一致
+        assert_eq!(error, trash_error);
+        assert!(note_path.exists());
+    }
+
+    #[test]
+    fn stale_rename_cleanup_never_removes_local_note_directly_when_trash_fails() {
+        let root = test_root("stale-cleanup-keeps-local-note");
+        let note_path = root.join("note.md");
+        fs::write(&note_path, "hello").expect("write note");
+
+        let error = delete_note_file_with(
+            &note_path,
+            NoteFileDeleteMode::StaleRenameCleanup,
+            |_| Err(AppError::new("trash", "simulated trash failure")),
+        )
+        .expect_err("local stale files are never removed without the trash");
+
+        assert_eq!(error.code, "trash");
+        assert!(note_path.exists());
+    }
+
+    #[test]
+    fn normal_delete_reports_wsl_trash_unavailable_for_synthetic_wsl_path() {
+        let wsl_note = Path::new(r"\\wsl.localhost\Ubuntu-22.04\home\me\notes\a.md");
+
+        let error = delete_note_file_with(
+            wsl_note,
+            NoteFileDeleteMode::Explicit { permanent: false },
+            |_| Err(AppError::new("trash", "simulated trash failure")),
+        )
+        .expect_err("WSL trash failure is returned");
+
+        assert_eq!(error.code, "wslTrashUnavailable");
+        assert_eq!(
+            error.details.get("path").map(String::as_str),
+            Some(wsl_note.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            error.details.get("trashError").map(String::as_str),
+            Some("simulated trash failure")
+        );
+    }
+
+    #[test]
+    fn normal_delete_keeps_note_and_metadata_when_trash_fails() {
+        let store = test_store("trash-unavailable-keeps-note");
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "Local note".into(),
+                content: "hello".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+        let note_path = store.note_path_in_category(&note.file_name, &note.category);
+
+        let error = store
+            .delete_note_with(
+                &note.id,
+                false,
+                |_| Err(AppError::new("trash", "simulated trash failure")),
+            )
+            .expect_err("trash failure is returned");
+
+        assert_eq!(error.code, "trash");
+        assert!(note_path.exists());
+        assert_eq!(
+            store
+                .read_note(&note.id)
+                .expect("note metadata remains")
+                .content,
+            "hello"
+        );
+        assert_eq!(store.list_notes().expect("list notes").len(), 1);
+    }
+
+    #[test]
+    fn permanent_delete_bypasses_trash_and_removes_note_images() {
+        let store = test_store("permanent-delete-bypasses-trash");
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "Local note".into(),
+                content: "hello".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+        let note_path = store.note_path_in_category(&note.file_name, &note.category);
+        let images_dir = store.images_dir(&note.id);
+        fs::create_dir_all(&images_dir).expect("create images dir");
+        fs::write(images_dir.join("photo.png"), "png").expect("write image");
+
+        store
+            .delete_note_with(&note.id, true, |_| -> Result<(), AppError> {
+                panic!("trash should not be used for permanent delete")
+            })
+            .expect("permanent delete note");
+
+        assert!(!note_path.exists());
+        assert!(!images_dir.exists());
+        assert!(store.read_note(&note.id).is_err());
+        assert!(store.list_notes().expect("list after delete").is_empty());
+    }
+
+    #[test]
+    fn update_note_removes_stale_note_when_delete_callback_succeeds() {
+        let store = test_store("update-cleanup");
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "Local note".into(),
+                content: "hello".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+        let old_path = store.note_path_in_category(&note.file_name, &note.category);
+
+        let updated = store
+            .update_note_with(
+                &note.id,
+                SaveNoteRequest {
+                    title: "Renamed local note".into(),
+                    content: "new body".into(),
+                    category: String::new(),
+                },
+                |path| {
+                    let saved = store
+                        .read_note(&note.id)
+                        .expect("metadata saved before cleanup");
+                    assert_eq!(saved.title, "Renamed local note");
+                    assert_eq!(saved.content, "new body");
+                    fs::remove_file(path).map_err(AppError::from)
+                },
+            )
+            .expect("rename cleanup removes stale note");
+        let new_path = store.note_path_in_category(&updated.file_name, &updated.category);
+
+        assert_ne!(old_path, new_path);
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+        assert_eq!(
+            store
+                .read_note(&note.id)
+                .expect("updated metadata remains")
+                .content,
+            "new body"
+        );
+        assert_eq!(store.list_notes().expect("list notes").len(), 1);
+    }
+
+    #[test]
+    fn update_note_keeps_saved_note_when_stale_cleanup_fails() {
+        let store = test_store("update-cleanup-failure");
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "Local note".into(),
+                content: "hello".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+
+        let updated = store
+            .update_note_with(
+                &note.id,
+                SaveNoteRequest {
+                    title: "Renamed local note".into(),
+                    content: "new body".into(),
+                    category: String::new(),
+                },
+                |_| Err(AppError::new("trash", "simulated trash failure")),
+            )
+            .expect("cleanup failure does not fail a saved update");
+
+        let saved = store.read_note(&note.id).expect("read renamed note");
+        assert_eq!(saved.title, updated.title);
+        assert_eq!(saved.content, "new body");
+        assert_eq!(store.list_notes().expect("list notes").len(), 1);
+    }
+
+    #[test]
+    fn update_note_preserves_content_when_only_title_case_changes() {
+        let store = test_store("update-case-only-rename");
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "Foo".into(),
+                content: "hello".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+
+        store
+            .update_note_with(
+                &note.id,
+                SaveNoteRequest {
+                    title: "foo".into(),
+                    content: "new body".into(),
+                    category: String::new(),
+                },
+                |path| fs::remove_file(path).map_err(AppError::from),
+            )
+            .expect("case-only rename preserves note");
+
+        let saved = store.read_note(&note.id).expect("read case-renamed note");
+        assert_eq!(saved.title, "foo");
+        assert_eq!(saved.content, "new body");
+        assert_eq!(store.list_notes().expect("list notes").len(), 1);
+    }
+
+    #[test]
+    fn permanent_delete_removes_note_and_metadata() {
+        let store = test_store("permanent-delete-note");
+        let note = store
+            .create_note(SaveNoteRequest {
+                title: "Local note".into(),
+                content: "hello".into(),
+                category: String::new(),
+            })
+            .expect("create note");
+        let note_path = store.note_path_in_category(&note.file_name, &note.category);
+
+        store
+            .delete_note(&note.id, true)
+            .expect("permanent delete note");
+
+        assert!(!note_path.exists());
+        assert!(store.read_note(&note.id).is_err());
+        assert!(store.list_notes().expect("list after delete").is_empty());
     }
 
     #[test]
@@ -1848,7 +2300,7 @@ mod tests {
         assert_eq!(updated.content, "# 新标题\nsecond line");
         assert_ne!(updated.file_name, created.file_name);
 
-        store.delete_note(&created.id).expect("delete note");
+        store.delete_note(&created.id, false).expect("delete note");
         assert!(store.read_note(&created.id).is_err());
         assert!(store.list_notes().expect("list after delete").is_empty());
     }
