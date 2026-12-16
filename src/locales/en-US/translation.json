@@ -47,6 +47,7 @@
     "categoryNotFound": "Category \"{{category}}\" not found",
     "desktopConfig": "Failed to update desktop configuration",
     "duplicateShortcut": "Show/Hide shortcut cannot be the same as Quick Note shortcut",
+    "externalFileNotFound": "File not found: {{path}}",
     "imagePasteFailed": "Image paste failed",
     "imageTooLarge": "Image file too large (max 20 MB)",
     "linkNoteNotFound": "Linked note not found: {{title}}",
@@ -106,6 +107,7 @@
       "label": "External File · {{path}}"
     },
     "externalFiles": {
+      "missing": "Not found",
       "remove": "Remove from list",
       "title": "External Files"
     },

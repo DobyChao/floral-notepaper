@@ -81,12 +81,21 @@ import {
   getNote,
   listCategories,
   listNotes,
+  loadExternalFileHistory,
   moveNoteCategory,
   readExternalFile,
   renameCategory,
   saveExternalFile,
+  saveExternalFileHistory,
   updateNote,
 } from "../features/notes/api";
+import {
+  externalFileTitle,
+  externalFilesToHistory,
+  historyToExternalFiles,
+  isExternalFilePresent,
+  normalizeExternalFileHistory,
+} from "../features/notes/externalFileHistory";
 import { cleanUnusedImages, saveImage, saveImageFromPath } from "../features/images/api";
 import {
   imageExtensionFromFile,
@@ -99,7 +108,12 @@ import {
   useImagePaste,
 } from "../features/images/useImagePaste";
 import { useImageBaseDir } from "../features/images/useImageBaseDir";
-import type { ExternalFile, Note, NoteMetadata } from "../features/notes/types";
+import type {
+  ExternalFile,
+  ExternalFileHistory,
+  Note,
+  NoteMetadata,
+} from "../features/notes/types";
 import {
   countNoteChars,
   filterNotes,
@@ -424,6 +438,8 @@ export function MainWindow({
   const { t } = useTranslation();
   const [notes, setNotes] = useState<NoteMetadata[]>([]);
   const [externalFiles, setExternalFiles] = useState<ExternalFile[]>([]);
+  // 外部文件打开记录：恢复完成（引导读盘成功）后才允许落盘，避免空历史覆盖磁盘
+  const [historyReady, setHistoryReady] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<ViewMode>(
@@ -509,6 +525,9 @@ export function MainWindow({
   const measureRafRef = useRef<number>(0);
   const measureControllerRef = useRef<AbortController | null>(null);
   const prevSelectedIdRef = useRef(selectedId);
+  // 「磁盘上的历史现在是什么」的 JSON 基准：与落盘 effect 的输出做字符串比较，相同就跳过写入。
+  // null 表示基准未知（读盘失败/保存失败），下次状态变化时强制重写
+  const persistedHistoryRef = useRef<string | null>(null);
   const externalFileMtimeRef = useRef<number>(0);
   const lastExternalSaveRef = useRef<number>(0);
   const imageBaseDir = useImageBaseDir();
@@ -552,6 +571,15 @@ export function MainWindow({
     () => externalFiles.find((f) => f.id === selectedId) ?? null,
     [externalFiles, selectedId],
   );
+  // 集中更新单条外部文件的 missing 标记：值没变时返回原数组，
+  // 1 秒一次的 mtime 轮询每轮都会探测，不能每次都触发重渲染
+  const setExternalFileMissing = useCallback((id: string, missing: boolean) => {
+    setExternalFiles((current) => {
+      const file = current.find((f) => f.id === id);
+      if (!file || Boolean(file.missing) === missing) return current;
+      return current.map((f) => (f.id === id ? { ...f, missing } : f));
+    });
+  }, []);
   const updateStatusHydratedRef = useRef(false);
 
   const isExternal = selectedExternalFile !== null;
@@ -796,19 +824,21 @@ export function MainWindow({
   }, [loadEpoch]);
 
   const loadExternalFile = useCallback(
-    async (filePath: string) => {
+    async (filePath: string, options: { quiet?: boolean } = {}) => {
       const epoch = loadEpoch.bump();
       try {
         const [fileContent, mtime] = await Promise.all([
           readExternalFile(filePath),
           getFileModifiedTime(filePath),
         ]);
-        const fileName = filePath.split(/[\\/]/).pop() ?? filePath;
-        const displayTitle = fileName.replace(/\.(md|txt)$/i, "");
+        const displayTitle = externalFileTitle(filePath);
 
         setExternalFiles((current) => {
-          if (current.some((f) => f.id === filePath)) {
-            return current;
+          const existing = current.find((f) => f.id === filePath);
+          if (existing) {
+            // 文件回来了就自愈：读成功即清除 missing 标记
+            if (!existing.missing) return current;
+            return current.map((f) => (f.id === filePath ? { ...f, missing: false } : f));
           }
           return [
             ...current,
@@ -832,10 +862,16 @@ export function MainWindow({
         setNoteTransitionKey((k) => k + 1);
         externalFileMtimeRef.current = mtime;
       } catch (error) {
+        // quiet（启动恢复上次查看的文件）：找不到只标记不弹提示——它每次启动都会出现，
+        // 列表上的标记已经说明了情况；文件在但读不了仍提示原始错误
+        if (options.quiet && !(await isExternalFilePresent(filePath))) {
+          setExternalFileMissing(filePath, true);
+          return;
+        }
         showToast(getErrorMessage(error));
       }
     },
-    [loadEpoch],
+    [loadEpoch, setExternalFileMissing],
   );
 
   useEffect(() => {
@@ -851,11 +887,18 @@ export function MainWindow({
 
     async function bootstrap() {
       setIsLoading(true);
+      // 历史读失败不能拖垮启动，也不能落盘（会用空历史覆盖读不出来的文件），
+      // 本次运行 historyReady 保持 false
+      let normalizedHistory: ExternalFileHistory | null = null;
       try {
-        const [loadedConfig, loadedNotes, loadedCategories] = await Promise.all([
+        const [loadedConfig, loadedNotes, loadedCategories, loadedHistory] = await Promise.all([
           getConfig(),
           listNotes(),
           listCategories(),
+          loadExternalFileHistory().catch((error) => {
+            console.error("failed to load external file history", error);
+            return undefined;
+          }),
         ]);
         if (cancelled) return;
         setSettingsConfig(loadedConfig);
@@ -864,6 +907,18 @@ export function MainWindow({
         setNotes(loadedNotes);
         setCategories(loadedCategories);
         setCollapsedCategories(new Set(loadedCategories));
+        if (loadedHistory !== undefined) {
+          const normalized = normalizeExternalFileHistory(loadedHistory);
+          normalizedHistory = normalized;
+          // 基准先记下「磁盘上现在是什么」；列表用函数式并入，
+          // 引导期间第二实例的 open-external-file 事件可能已经加进来一条
+          persistedHistoryRef.current = JSON.stringify(normalized);
+          setExternalFiles((current) => {
+            const known = new Set(current.map((f) => f.id));
+            const restored = historyToExternalFiles(normalized).filter((f) => !known.has(f.id));
+            return restored.length > 0 ? [...current, ...restored] : current;
+          });
+        }
         if (loadedNotes[0]) {
           const note = await getNote(loadedNotes[0].id);
           if (!cancelled) applyNote(note);
@@ -875,7 +930,24 @@ export function MainWindow({
           const startupFile = await takeStartupFile();
           if (!cancelled && startupFile) {
             await loadExternalFile(startupFile);
+          } else if (!cancelled && normalizedHistory?.lastSelected) {
+            // 恢复上次查看的外部文件：读失败时由 loadExternalFile 的 quiet 分支探测标记
+            await loadExternalFile(normalizedHistory.lastSelected, { quiet: true });
           }
+        }
+
+        // 从这一步起才允许落盘：落盘 effect 从「当前选中的外部文件」推出 lastSelected，
+        // 上面两步（选中第一篇笔记 / 恢复上次的外部文件）必须先完成
+        if (!cancelled && normalizedHistory) {
+          setHistoryReady(true);
+          // 不等待地启动存在性探测：不阻塞加载态，断开的网络路径可能要等很久
+          void Promise.all(
+            normalizedHistory.files.map(async (entry) => {
+              const present = await isExternalFilePresent(entry.path);
+              if (cancelled) return;
+              setExternalFileMissing(entry.path, !present);
+            }),
+          ).catch(() => undefined);
         }
       } catch (error) {
         if (!cancelled) showToast(getErrorMessage(error));
@@ -888,7 +960,23 @@ export function MainWindow({
     return () => {
       cancelled = true;
     };
-  }, [applyNote, clearCurrentNote, syncDefaultViewMode]);
+  }, [applyNote, clearCurrentNote, syncDefaultViewMode, loadExternalFile, setExternalFileMissing]);
+
+  // 外部文件打开记录落盘：从状态反推要存的内容，与磁盘基准一致就跳过写入
+  // （启动后什么都没变时不会有任何写入，missing 标记变化也不会，因为它不持久化）
+  useEffect(() => {
+    if (!historyReady) return;
+    const next = externalFilesToHistory(externalFiles, selectedExternalFile?.id ?? null);
+    const serialized = JSON.stringify(next);
+    if (serialized === persistedHistoryRef.current) return;
+    persistedHistoryRef.current = serialized;
+    saveExternalFileHistory(next).catch((error: unknown) => {
+      // 写盘失败意味着「移除后不再出现」会在重启后悄悄失效，用户应该知道；
+      // 清空基准让下次状态变化时重试
+      persistedHistoryRef.current = null;
+      showToast(getErrorMessage(error));
+    });
+  }, [historyReady, externalFiles, selectedExternalFile]);
 
   // 其它窗口（便签/磁贴的字号缩放）与后端（托盘开关、保存回传）广播的配置变更同步到设置状态。
   // 本窗口自己 emit 的回声与当前状态内容一致，保留原对象以跳过无谓的重渲染
@@ -1195,6 +1283,8 @@ export function MainWindow({
       try {
         const mtime = await getFileModifiedTime(selectedExternalFile.filePath);
         if (selectedIdRef.current !== selectedExternalFile.id) return;
+        // 探测成功：之前标过「找不到」的条目自愈
+        setExternalFileMissing(selectedExternalFile.id, false);
         if (mtime !== externalFileMtimeRef.current) {
           externalFileMtimeRef.current = mtime;
           const fileContent = await readExternalFile(selectedExternalFile.filePath);
@@ -1205,12 +1295,14 @@ export function MainWindow({
           setSaveState("saved");
         }
       } catch {
-        // file may have been deleted or become inaccessible
+        // 运行中文件消失（删除/不可访问）：标记找不到，内容仍留在编辑器里。
+        // 落盘历史里没有 missing，任何路径都不删记录
+        setExternalFileMissing(selectedExternalFile.id, true);
       }
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [selectedExternalFile]);
+  }, [selectedExternalFile, setExternalFileMissing]);
 
   useEffect(() => {
     function closeMenus() {
@@ -1314,6 +1406,9 @@ export function MainWindow({
           if (stillCurrent()) {
             externalFileMtimeRef.current = mtime;
           }
+          // 保存会重建被删掉的文件（save_external_file 里有 create_dir_all），
+          // 而轮询在保存后 2 秒内是跳过的，这里主动清掉「找不到」标记
+          setExternalFileMissing(externalFile.id, false);
           lastExternalSaveRef.current = Date.now();
           settleSaveState(contentValueRef.current === contentSnapshot ? "saved" : "dirty");
         } else {
@@ -1335,7 +1430,7 @@ export function MainWindow({
         return false;
       }
     },
-    [replaceNoteMetadata],
+    [replaceNoteMetadata, setExternalFileMissing],
   );
 
   const saveCurrentNote = useCallback(
@@ -1624,6 +1719,8 @@ export function MainWindow({
         getFileModifiedTime(file.filePath),
       ]);
       if (!loadEpoch.isCurrent(epoch)) return;
+      // 读成功即清除「找不到」标记：文件回来了就自愈
+      setExternalFileMissing(id, false);
       selectedIdRef.current = id;
       titleValueRef.current = file.title;
       contentValueRef.current = fileContent;
@@ -1635,7 +1732,19 @@ export function MainWindow({
       setNoteTransitionKey((k) => k + 1);
       externalFileMtimeRef.current = mtime;
     } catch (error) {
-      showToast(getErrorMessage(error));
+      // 再探测一次区分原因：文件不在了标记并提示，文件在但读不了（编码、权限）提示原始错误。
+      // 不跳过已标记的条目，否则文件恢复后点不开
+      if (await isExternalFilePresent(file.filePath)) {
+        showToast(getErrorMessage(error));
+      } else {
+        setExternalFileMissing(id, true);
+        showToast(
+          t("errors.externalFileNotFound", {
+            path: file.filePath,
+            defaultValue: "找不到文件：{{path}}",
+          }),
+        );
+      }
     } finally {
       setIsLoading(false);
     }
@@ -2692,10 +2801,13 @@ export function MainWindow({
                       {externalFiles.map((file) => {
                         const isSelected = file.id === selectedId;
                         const isHovered = file.id === hoveredId;
+                        const isMissing = Boolean(file.missing);
 
                         return (
                           <button
                             key={file.id}
+                            data-external-file="true"
+                            data-external-file-missing={isMissing ? "true" : undefined}
                             onClick={() => void handleSelectExternalFile(file.id)}
                             onMouseEnter={() => setHoveredId(file.id)}
                             onMouseLeave={() => setHoveredId(null)}
@@ -2717,7 +2829,7 @@ export function MainWindow({
                               <span
                                 className={`text-[13px] font-display font-medium truncate pr-2 transition-colors flex items-center gap-1.5 ${
                                   isSelected ? "text-bamboo" : "text-ink-soft"
-                                }`}
+                                } ${isMissing ? "opacity-50" : ""}`}
                               >
                                 <svg
                                   width="12"
@@ -2734,6 +2846,11 @@ export function MainWindow({
                                   <polyline points="14 2 14 8 20 8" />
                                 </svg>
                                 {file.title}
+                                {isMissing && (
+                                  <span className="shrink-0 text-[10px] leading-none px-1.5 py-0.5 rounded-full border border-paper-deep/60 text-ink-ghost font-body">
+                                    {t("main.externalFiles.missing", { defaultValue: "找不到" })}
+                                  </span>
+                                )}
                               </span>
                               <button
                                 onClick={(e) => {

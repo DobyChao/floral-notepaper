@@ -1,6 +1,12 @@
 import { i18n } from "../../locales";
-import { describe, expect, test } from "vitest";
-import { getErrorMessage } from "./api";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { getErrorMessage, loadExternalFileHistory, saveExternalFileHistory } from "./api";
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: tauri.invoke,
+}));
 
 describe("notes api error localization", () => {
   test("localizes structured backend errors with interpolation details", () => {
@@ -45,5 +51,28 @@ describe("notes api error localization", () => {
         message: "something went wrong",
       }),
     ).toBe("something went wrong");
+  });
+});
+
+describe("external file history api", () => {
+  beforeEach(() => {
+    tauri.invoke.mockReset();
+  });
+
+  test("loadExternalFileHistory reads the history command without arguments", async () => {
+    const history = { files: [{ path: "D:\\a.md" }], lastSelected: null };
+    tauri.invoke.mockResolvedValueOnce(history);
+
+    await expect(loadExternalFileHistory()).resolves.toEqual(history);
+    expect(tauri.invoke).toHaveBeenCalledWith("external_file_history_get");
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  test("saveExternalFileHistory passes the history payload through", async () => {
+    tauri.invoke.mockResolvedValueOnce(undefined);
+    const history = { files: [{ path: "D:\\a.md" }], lastSelected: "D:\\a.md" };
+
+    await expect(saveExternalFileHistory(history)).resolves.toBeUndefined();
+    expect(tauri.invoke).toHaveBeenCalledWith("external_file_history_save", { history });
   });
 });

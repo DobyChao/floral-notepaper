@@ -47,6 +47,7 @@
     "categoryNotFound": "分類「{{category}}」不存在",
     "desktopConfig": "桌面配置更新失敗",
     "duplicateShortcut": "顯示／隱藏視窗快捷鍵不能與呼出小窗快捷鍵重複",
+    "externalFileNotFound": "找不到檔案：{{path}}",
     "imagePasteFailed": "圖片貼上失敗",
     "imageTooLarge": "圖片檔案過大（上限 20 MB）",
     "linkNoteNotFound": "找不到連結的筆記：{{title}}",
@@ -106,6 +107,7 @@
       "label": "外部檔案 · {{path}}"
     },
     "externalFiles": {
+      "missing": "找不到",
       "remove": "從清單移除",
       "title": "外部檔案"
     },

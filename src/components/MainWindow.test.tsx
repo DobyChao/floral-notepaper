@@ -12,6 +12,14 @@ import * as ToastModule from "./Toast";
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 
+// 「磁盘上的外部文件历史」「磁盘上的外部文件」「系统指定的启动文件」：
+// 模拟重启时保留前两份即可，startupFile 按产品语义只被取走一次
+let historyDisk: { files: { path: string }[]; lastSelected: string | null };
+let filesOnDisk: Record<string, string>;
+let startupFile: string | null;
+let failHistoryGet: boolean;
+const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: tauri.invoke,
   convertFileSrc: (path: string) => path,
@@ -158,7 +166,18 @@ const focusedLabel = () =>
     : null;
 
 beforeEach(async () => {
-  tauri.listen.mockResolvedValue(() => {});
+  historyDisk = { files: [], lastSelected: null };
+  filesOnDisk = {};
+  startupFile = null;
+  failHistoryGet = false;
+  eventHandlers.clear();
+  tauri.invoke.mockClear();
+  tauri.listen.mockImplementation(
+    async (name: string, handler: (event: { payload: unknown }) => void) => {
+      eventHandlers.set(name, handler);
+      return () => eventHandlers.delete(name);
+    },
+  );
   tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     switch (command) {
       case "config_get":
@@ -176,7 +195,32 @@ beforeEach(async () => {
         if (!metadata) throw new Error(`unexpected notes_get for ${String(args?.id)}`);
         return { ...metadata, content: `${metadata.title} 的正文` };
       }
-      case "take_startup_file":
+      case "take_startup_file": {
+        const value = startupFile;
+        startupFile = null;
+        return value;
+      }
+      case "external_file_history_get":
+        if (failHistoryGet) throw new Error("history read failed");
+        return historyDisk;
+      case "external_file_history_save":
+        historyDisk = (args?.history ?? {
+          files: [],
+          lastSelected: null,
+        }) as typeof historyDisk;
+        return null;
+      case "read_external_file": {
+        const path = String(args?.path);
+        if (!(path in filesOnDisk)) throw new Error(`file not found: ${path}`);
+        return filesOnDisk[path];
+      }
+      case "get_file_modified_time": {
+        const path = String(args?.path);
+        if (!(path in filesOnDisk)) throw new Error(`file not found: ${path}`);
+        return 1000;
+      }
+      case "save_external_file":
+        filesOnDisk[String(args?.path)] = String(args?.content);
         return null;
       case "update_status":
         return { status: "idle", latestVersion: null };
@@ -706,5 +750,178 @@ describe("toolbar insert local image", () => {
       toast.mockRestore();
       restore();
     }
+  });
+});
+
+describe("external file open history across restarts", () => {
+  const A = "D:\\notes\\a.md";
+  const B = "D:\\notes\\b.txt";
+  const editorValue = () => container.querySelector<HTMLTextAreaElement>("textarea")!.value;
+  const externalFileItems = () =>
+    Array.from(container.querySelectorAll<HTMLElement>('[data-external-file="true"]'));
+  const externalFileItem = (path: string) => {
+    const item = externalFileItems().find((el) => el.querySelector("p")?.textContent === path);
+    if (!item) throw new Error(`external file item not rendered: ${path}`);
+    return item;
+  };
+  const persistedPaths = () => historyDisk.files.map((entry) => entry.path);
+  const historySaves = () =>
+    tauri.invoke.mock.calls.filter(([command]) => command === "external_file_history_save");
+  const invokeCalls = (command: string) =>
+    tauri.invoke.mock.calls.filter(([name]) => name === command);
+
+  async function until(condition: () => boolean, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition() && Date.now() < deadline) await settle(10);
+    if (!condition()) throw new Error("condition not met in time");
+  }
+
+  /** 直接触发第二实例的 open-external-file 事件（四个打开入口的公共汇点） */
+  async function emitExternalFile(path: string) {
+    const handler = eventHandlers.get("open-external-file");
+    if (!handler) throw new Error("no open-external-file listener");
+    await act(async () => {
+      handler({ payload: path });
+    });
+    await settle();
+  }
+
+  /** 模拟重启：卸载组件后用同一份磁盘状态（historyDisk / filesOnDisk）重新渲染 */
+  async function restartApp() {
+    await act(async () => root.unmount());
+    container.remove();
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <ContextMenuProvider>
+          <MainWindow />
+        </ContextMenuProvider>,
+      );
+    });
+    await settle();
+    await flushFrames();
+  }
+
+  async function openBothFiles() {
+    filesOnDisk[A] = "AAA 的内容";
+    filesOnDisk[B] = "BBB 的内容";
+    await emitExternalFile(A);
+    await emitExternalFile(B);
+  }
+
+  test("restores the opened files and the last viewed one after a restart", async () => {
+    await openBothFiles();
+
+    expect(externalFileItems().map((el) => el.querySelector("p")?.textContent)).toEqual([A, B]);
+    expect(editorValue()).toBe("BBB 的内容");
+    expect(historyDisk).toEqual({ files: [{ path: A }, { path: B }], lastSelected: B });
+
+    await restartApp();
+
+    expect(externalFileItems().map((el) => el.querySelector("p")?.textContent)).toEqual([A, B]);
+    // 上次正在看的是 B：重启后编辑区仍是它
+    expect(editorValue()).toBe("BBB 的内容");
+  });
+
+  test("a file specified at startup wins over the last viewed one", async () => {
+    const S = "D:\\notes\\s.md";
+    filesOnDisk[A] = "AAA 的内容";
+    await emitExternalFile(A);
+    tauri.invoke.mockClear();
+
+    filesOnDisk[S] = "SSS 的内容";
+    startupFile = S;
+    await restartApp();
+
+    expect(editorValue()).toBe("SSS 的内容");
+    expect(persistedPaths()).toEqual([A, S]);
+    expect(historyDisk.lastSelected).toBe(S);
+    expect(historySaves().length).toBeGreaterThan(0);
+  });
+
+  test("removing an entry only drops the record and keeps the file on disk", async () => {
+    await openBothFiles();
+    tauri.invoke.mockClear();
+
+    act(() =>
+      externalFileItem(A).querySelector<HTMLButtonElement>('button[title="从列表移除"]')!.click(),
+    );
+    await settle();
+
+    expect(externalFileItems().map((el) => el.querySelector("p")?.textContent)).toEqual([B]);
+    expect(persistedPaths()).toEqual([B]);
+    expect(invokeCalls("save_external_file")).toHaveLength(0);
+    expect(invokeCalls("notes_delete")).toHaveLength(0);
+
+    await restartApp();
+
+    expect(externalFileItems().map((el) => el.querySelector("p")?.textContent)).toEqual([B]);
+    expect(editorValue()).toBe("BBB 的内容");
+  });
+
+  test("a missing file stays listed and flagged, and opens once restored", async () => {
+    filesOnDisk[B] = "BBB 的内容";
+    historyDisk = { files: [{ path: A }, { path: B }], lastSelected: A };
+    await restartApp();
+
+    // 启动探测把 A 标成「找不到」；当前安静地停在第一篇笔记
+    await until(() => externalFileItem(A).getAttribute("data-external-file-missing") === "true");
+    expect(externalFileItem(B).getAttribute("data-external-file-missing")).toBeNull();
+    expect(editorValue()).toBe("归档 1 的正文");
+    // 记录仍在，不会悄悄删掉
+    expect(persistedPaths()).toContain(A);
+
+    const toast = vi.spyOn(ToastModule, "showToast");
+    try {
+      act(() => externalFileItem(A).click());
+      await settle(50);
+      expect(toast).toHaveBeenCalledWith(`找不到文件：${A}`);
+      expect(editorValue()).toBe("归档 1 的正文");
+      expect(externalFileItems()).toHaveLength(2);
+      expect(persistedPaths()).toContain(A);
+
+      // 文件回来了：点开正常打开，标记消失
+      filesOnDisk[A] = "AAA 的内容";
+      act(() => externalFileItem(A).click());
+      await settle(50);
+      expect(editorValue()).toBe("AAA 的内容");
+      expect(externalFileItem(A).getAttribute("data-external-file-missing")).toBeNull();
+    } finally {
+      toast.mockRestore();
+    }
+  });
+
+  test("lastSelected is null while a note is being viewed", async () => {
+    await openBothFiles();
+    tauri.invoke.mockClear();
+
+    act(() => noteItem("未分类 1").click());
+    await settle();
+
+    expect(editorValue()).toBe("未分类 1 的正文");
+    expect(persistedPaths()).toEqual([A, B]);
+    expect(historyDisk.lastSelected).toBeNull();
+  });
+
+  test("a failed history read neither blocks startup nor persists anything", async () => {
+    failHistoryGet = true;
+    filesOnDisk[A] = "AAA 的内容";
+    await restartApp();
+
+    expect(editorValue()).toBe("归档 1 的正文");
+
+    await emitExternalFile(A);
+    expect(externalFileItems()).toHaveLength(1);
+    await settle(50);
+    expect(historySaves()).toHaveLength(0);
+    expect(historyDisk).toEqual({ files: [], lastSelected: null });
+  });
+
+  test("an untouched startup writes nothing", async () => {
+    await settle(50);
+    expect(historySaves()).toHaveLength(0);
+    expect(historyDisk).toEqual({ files: [], lastSelected: null });
   });
 });

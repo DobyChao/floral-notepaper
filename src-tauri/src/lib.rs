@@ -5,6 +5,7 @@ pub mod services;
 pub mod updater;
 
 use locales::Locale;
+use services::external_files::{self, ExternalFileHistory};
 use services::notes::{default_store, AppConfig, AppError, Note, NoteMetadata, SaveNoteRequest};
 use std::{env, fs, io::Write, path::PathBuf};
 use tauri::{AppHandle, Emitter, Manager};
@@ -370,6 +371,16 @@ fn take_startup_file() -> Option<String> {
     desktop::take_startup_file()
 }
 
+#[tauri::command]
+fn external_file_history_get() -> Result<ExternalFileHistory, AppError> {
+    external_files::load(&external_files::default_history_path()?)
+}
+
+#[tauri::command]
+fn external_file_history_save(history: ExternalFileHistory) -> Result<(), AppError> {
+    external_files::save(&external_files::default_history_path()?, &history)
+}
+
 fn cli_version_or_help_requested() -> bool {
     env::args().any(|arg| matches!(arg.as_str(), "--version" | "-V" | "--help" | "-h"))
 }
@@ -512,7 +523,9 @@ pub fn run() {
             updater::commands::update_install,
             updater::commands::update_install_prepare_report,
             updater::commands::update_cancel,
-            take_startup_file
+            take_startup_file,
+            external_file_history_get,
+            external_file_history_save
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
