@@ -1473,4 +1473,22 @@ describe("sidebar sort", () => {
     expect(sortMenu()).toBeNull();
     expect(sortButton().getAttribute("aria-expanded")).toBe("false");
   });
+
+  test.each(["", "zh_CN", "auto"])(
+    "an invalid config.locale (%j) falls back like i18n instead of breaking the list",
+    async (locale) => {
+      // 手改过的 config.json：locale 不是合法 BCP 47 标签。Intl.Collator 对这种值抛 RangeError，
+      // 而 i18n（resolveAppLocale）会回退到浏览器语言——标题排序必须走同一套回退，主窗不能因此白屏
+      notes.push(note("u0", "未分类 0", "", 1));
+      try {
+        configDisk = { ...config, locale, sidebarSort: "title" };
+        await restartApp();
+
+        // 未分类笔记的标题序是 [0, 1, 2]，默认 updatedAt 序是 [1, 2, 0]
+        expect(orderIn(uncategorizedZone())).toEqual(["未分类 0", "未分类 1", "未分类 2"]);
+      } finally {
+        notes.pop();
+      }
+    },
+  );
 });

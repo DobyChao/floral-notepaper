@@ -142,6 +142,7 @@ import {
 } from "../features/notes/noteContextMenu";
 import { dropZoneCategory, type ListDropZone, type ListItemRef } from "../features/notes/listDrag";
 import { useListDrag } from "../features/notes/useListDrag";
+import { resolveAppLocale } from "../locales/locale-whitelist";
 import { openNotepadWindow, takeStartupFile, toggleTileWindow } from "../features/windows/api";
 import {
   closeCurrentWindow,
@@ -861,9 +862,11 @@ export function MainWindow({
 
   // 侧栏排序方式：config 里出现未知值时回落到默认「最近修改」
   const sidebarSort = normalizeSidebarSort(settingsConfig?.sidebarSort);
-  // 标题排序用应用自己的界面语言（跟随 config.locale），不用系统语言
+  // 标题排序用应用自己的界面语言，不用系统语言：和 i18n（syncLanguage）走同一个 resolveAppLocale。
+  // config.locale 保存时前后端都不校验，被手改成非法语言标签时 Intl.Collator 会在 render 里抛 RangeError，
+  // 主窗没有 ErrorBoundary，会直接白屏
   const titleCollator = useMemo(
-    () => createTitleCollator(settingsConfig?.locale ?? "zh-CN"),
+    () => createTitleCollator(resolveAppLocale(settingsConfig?.locale, navigator.language)),
     [settingsConfig?.locale],
   );
 
