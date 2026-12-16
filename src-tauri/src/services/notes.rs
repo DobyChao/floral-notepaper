@@ -72,6 +72,8 @@ pub struct AppConfig {
     pub tile_ctrl_close: bool,
     #[serde(default = "default_notepad_esc_close")]
     pub notepad_esc_close: bool,
+    #[serde(default = "default_sidebar_sort")]
+    pub sidebar_sort: String,
     #[serde(default)]
     pub tile_double_click_to_edit: bool,
     #[serde(default)]
@@ -1165,6 +1167,7 @@ impl NoteStore {
             remember_surface_size: default_remember_surface_size(),
             tile_ctrl_close: default_tile_ctrl_close(),
             notepad_esc_close: default_notepad_esc_close(),
+            sidebar_sort: default_sidebar_sort(),
             tile_double_click_to_edit: false,
             tile_save_returns_to_pin: false,
             tile_render_markdown: false,
@@ -1755,6 +1758,10 @@ fn default_notepad_esc_close() -> bool {
     true
 }
 
+fn default_sidebar_sort() -> String {
+    "updatedAt".into()
+}
+
 fn default_split_scroll_sync() -> bool {
     true
 }
@@ -1908,6 +1915,7 @@ mod tests {
         assert!(default_config.note_auto_save);
         assert!(default_config.note_surface_auto_save);
         assert!(default_config.notepad_esc_close);
+        assert_eq!(default_config.sidebar_sort, "updatedAt");
         assert_eq!(default_config.tile_color, "#f6f3ec");
         assert_eq!(default_config.tile_color_mode, "system");
         assert!(!default_config.tile_double_click_to_edit);
@@ -1945,6 +1953,7 @@ mod tests {
             remember_surface_size: true,
             tile_ctrl_close: true,
             notepad_esc_close: true,
+            sidebar_sort: "title".into(),
             tile_double_click_to_edit: true,
             tile_save_returns_to_pin: true,
             tile_render_markdown: false,
@@ -1999,6 +2008,38 @@ mod tests {
             .expect("save config with esc close off");
         let reloaded = store.load_config().expect("reload config");
         assert!(!reloaded.notepad_esc_close);
+    }
+
+    #[test]
+    fn keeps_sidebar_sort_default_when_config_lacks_field() {
+        let store = test_store("sidebar-sort-default");
+        fs::create_dir_all(store.config_dir.as_path()).expect("create config dir");
+
+        // 旧版本 config.json 没有 sidebarSort 字段，读入时应回落到默认「最近修改」
+        let legacy = serde_json::json!({
+            "globalShortcut": "Ctrl+Space",
+            "closeToTray": true,
+            "autostart": false,
+            "defaultViewMode": "split"
+        });
+        fs::write(
+            store.config_path(),
+            serde_json::to_string_pretty(&legacy).expect("serialize legacy config"),
+        )
+        .expect("write legacy config");
+
+        let loaded = store.load_config().expect("load legacy config");
+        assert_eq!(loaded.sidebar_sort, "updatedAt");
+
+        // 回写后的 config 补上该字段，再次读入保持不变
+        store
+            .save_config(AppConfig {
+                sidebar_sort: "title".into(),
+                ..loaded
+            })
+            .expect("save config with title sort");
+        let reloaded = store.load_config().expect("reload config");
+        assert_eq!(reloaded.sidebar_sort, "title");
     }
 
     #[test]

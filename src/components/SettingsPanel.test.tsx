@@ -46,6 +46,7 @@ const config: AppConfig = {
   rememberSurfaceSize: true,
   tileCtrlClose: true,
   notepadEscClose: true,
+  sidebarSort: "updatedAt",
   tileDoubleClickToEdit: true,
   tileSaveReturnsToPin: false,
   tileRenderMarkdown: true,

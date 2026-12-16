@@ -1,7 +1,10 @@
 use crate::json_io::write_json_atomic;
 use crate::services::notes::{default_config_dir, AppError};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +46,43 @@ pub fn load(path: &Path) -> Result<ExternalFileHistory, AppError> {
 
 pub fn save(path: &Path, history: &ExternalFileHistory) -> Result<(), AppError> {
     write_json_atomic(path, history)
+}
+
+/// 外部文件自身的修改 / 创建时间（Unix epoch 毫秒），供侧栏排序使用。
+/// 与打开记录无关，不落盘；「取不到」的判定和 isExternalFilePresent 一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalFileTimes {
+    pub modified_at: u64,
+    /// 平台或文件系统不支持创建时间时为 None（Linux 上取决于内核与文件系统）
+    pub created_at: Option<u64>,
+}
+
+fn epoch_millis(system_time: std::time::SystemTime) -> u64 {
+    system_time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 文件在且能取到修改时间 → Some；不存在、无权限等 → None
+pub fn read_times(path: &Path) -> Option<ExternalFileTimes> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified_at = epoch_millis(metadata.modified().ok()?);
+    let created_at = metadata.created().ok().map(epoch_millis);
+    Some(ExternalFileTimes {
+        modified_at,
+        created_at,
+    })
+}
+
+/// 批量读取时间：结果与输入按下标对齐，单个路径失败返回 None，不影响整批。
+/// 调用方（lib.rs 的命令）应放在 spawn_blocking 里执行，断开的网络路径可能很久才返回。
+pub fn read_times_batch(paths: &[String]) -> Vec<Option<ExternalFileTimes>> {
+    paths
+        .iter()
+        .map(|path| read_times(Path::new(path)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -142,6 +182,58 @@ mod tests {
         };
         save(&path, &history).expect("save over corrupt history");
         assert_eq!(load(&path).expect("reload history"), history);
+    }
+
+    #[test]
+    fn read_times_returns_modified_and_created_for_existing_file() {
+        let root = test_root("external-times-existing");
+        let path = root.join("note.md");
+        fs::write(&path, "hello").expect("write test file");
+
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let times = read_times(&path).expect("existing file should yield times");
+
+        // 修改时间不早于测试开始前 1 分钟（容差防时钟抖动），且是毫秒精度
+        assert!(
+            times.modified_at
+                >= started
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("epoch")
+                    .as_millis() as u64
+        );
+        // 创建时间只在平台稳定支持时断言：Linux 取决于内核和文件系统
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(
+            times.created_at.is_some(),
+            "windows/macos should report created_at"
+        );
+    }
+
+    #[test]
+    fn read_times_returns_none_for_missing_path() {
+        let root = test_root("external-times-missing");
+        let path = root.join("no-such-file.md");
+        assert_eq!(read_times(&path), None);
+        assert_eq!(read_times(&root.join("no-such-dir").join("x.md")), None);
+    }
+
+    #[test]
+    fn read_times_batch_aligns_results_with_input_indexes() {
+        let root = test_root("external-times-batch");
+        let present = root.join("a.md");
+        fs::write(&present, "content").expect("write test file");
+        let missing = root.join("gone.md");
+
+        let results = read_times_batch(&[
+            present.to_string_lossy().to_string(),
+            missing.to_string_lossy().to_string(),
+            present.to_string_lossy().to_string(),
+        ]);
+
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_some());
+        assert_eq!(results[1], None);
+        assert_eq!(results[2], results[0]);
     }
 
     #[test]

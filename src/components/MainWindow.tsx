@@ -43,10 +43,11 @@ import {
   getConfig,
   isSameConfig,
   migrateDataDir,
+  normalizeSidebarSort,
   normalizeViewMode,
   saveConfig,
 } from "../features/settings/api";
-import type { AppConfig, ViewMode } from "../features/settings/types";
+import type { AppConfig, SidebarSortMode, ViewMode } from "../features/settings/types";
 import {
   FONT_ZOOM_DEFAULT,
   getFontZoomDirection,
@@ -77,6 +78,7 @@ import {
   deleteCategory,
   deleteNote,
   getErrorMessage,
+  getExternalFileTimes,
   getFileModifiedTime,
   getNote,
   listCategories,
@@ -112,9 +114,15 @@ import { useImageBaseDir } from "../features/images/useImageBaseDir";
 import type {
   ExternalFile,
   ExternalFileHistory,
+  ExternalFileTimes,
   Note,
   NoteMetadata,
 } from "../features/notes/types";
+import {
+  createTitleCollator,
+  sortSidebarItems,
+  type SidebarListItem,
+} from "../features/notes/sidebarSort";
 import {
   countNoteChars,
   filterNotes,
@@ -134,6 +142,7 @@ import {
 } from "../features/notes/noteContextMenu";
 import { dropZoneCategory, type ListDropZone, type ListItemRef } from "../features/notes/listDrag";
 import { useListDrag } from "../features/notes/useListDrag";
+import { resolveAppLocale } from "../locales/locale-whitelist";
 import { openNotepadWindow, takeStartupFile, toggleTileWindow } from "../features/windows/api";
 import {
   closeCurrentWindow,
@@ -171,6 +180,11 @@ interface CategoryMenuState {
   x: number;
   y: number;
   category: string;
+}
+
+interface SortMenuState {
+  x: number;
+  y: number;
 }
 
 type FormatAction =
@@ -506,12 +520,18 @@ export function MainWindow({
   const [categoryMenuClosing, setCategoryMenuClosing] = useState(false);
   const [categoryMenuConfirmDelete, setCategoryMenuConfirmDelete] = useState(false);
   const [categoryMenuHoverSuppressed, setCategoryMenuHoverSuppressed] = useState(false);
+  const [sortMenu, setSortMenu] = useState<SortMenuState | null>(null);
+  const [sortMenuClosing, setSortMenuClosing] = useState(false);
   const { popupRef: noteMenuRef, popupPosition: noteMenuPosition } = useViewportPopupPosition(
     noteMenu,
     `${noteMenuMode}:${categories.length}`,
   );
   const { popupRef: categoryMenuRef, popupPosition: categoryMenuPosition } =
     useViewportPopupPosition(categoryMenu, categoryMenuConfirmDelete);
+  const { popupRef: sortMenuRef, popupPosition: sortMenuPosition } = useViewportPopupPosition(
+    sortMenu,
+    categories.length,
+  );
   const contentRef = useRef<HTMLTextAreaElement>(null);
   // 工具栏「插入图片」用的隐藏文件选择器：组件里只放一份，编辑/分栏与即时视图共用
   const localImageInputRef = useRef<HTMLInputElement>(null);
@@ -576,15 +596,76 @@ export function MainWindow({
     () => externalFiles.find((f) => f.id === selectedId) ?? null,
     [externalFiles, selectedId],
   );
-  // 集中更新单条外部文件的 missing 标记：值没变时返回原数组，
-  // 1 秒一次的 mtime 轮询每轮都会探测，不能每次都触发重渲染
-  const setExternalFileMissing = useCallback((id: string, missing: boolean) => {
-    setExternalFiles((current) => {
-      const file = current.find((f) => f.id === id);
-      if (!file || Boolean(file.missing) === missing) return current;
-      return current.map((f) => (f.id === id ? { ...f, missing } : f));
-    });
-  }, []);
+  // 集中更新单条外部文件的 missing 标记与排序时间：值没变时返回原数组，
+  // 1 秒一次的 mtime 轮询每轮都会探测，不能每次都触发重渲染。
+  // times 与 missing 互斥（times 有值 = 文件在）：标 missing 时一并清掉时间
+  const setExternalFileStatus = useCallback(
+    (id: string, status: { missing?: boolean; times?: ExternalFileTimes | null }) => {
+      setExternalFiles((current) => {
+        const index = current.findIndex((f) => f.id === id);
+        if (index < 0) return current;
+        const file = current[index];
+        const hasTimes = status.times !== undefined && status.times !== null;
+        const missing = hasTimes ? false : (status.missing ?? Boolean(file.missing));
+        const times = hasTimes ? status.times : missing ? undefined : file.times;
+        const sameTimes =
+          (file.times === undefined) === (times === undefined) &&
+          file.times?.modifiedAt === times?.modifiedAt &&
+          file.times?.createdAt === times?.createdAt;
+        if (Boolean(file.missing) === missing && sameTimes) return current;
+        const next = { ...file };
+        if (missing) next.missing = true;
+        else delete next.missing;
+        if (times) next.times = times;
+        else delete next.times;
+        return current.map((f, i) => (i === index ? next : f));
+      });
+    },
+    [],
+  );
+
+  // 批量探测结果落到对应条目：null（文件不在/读不到）视为 missing，并清掉时间
+  const applyExternalFileTimes = useCallback(
+    (timesByPath: Map<string, ExternalFileTimes | null>) => {
+      setExternalFiles((current) => {
+        let changed = false;
+        const next = current.map((file) => {
+          if (!timesByPath.has(file.id)) return file;
+          const times = timesByPath.get(file.id) ?? undefined;
+          const nextMissing = times === undefined;
+          const sameTimes =
+            (file.times === undefined) === (times === undefined) &&
+            file.times?.modifiedAt === times?.modifiedAt &&
+            file.times?.createdAt === times?.createdAt;
+          if (Boolean(file.missing) === nextMissing && sameTimes) return file;
+          changed = true;
+          if (times) return { ...file, times, missing: undefined };
+          return { ...file, times: undefined, missing: true };
+        });
+        return changed ? next : current;
+      });
+    },
+    [],
+  );
+
+  // 批量刷新外部文件时间（默认全部）：存在性 + 排序时间一次拿到。
+  // 失败只影响排序精度（按未知时间排在末尾），不打断调用方的其他操作
+  const refreshExternalFileTimes = useCallback(
+    async (paths?: string[]) => {
+      const targets = paths ?? externalFilesRef.current.map((f) => f.filePath);
+      if (targets.length === 0) return;
+      try {
+        const results = await getExternalFileTimes(targets);
+        const timesByPath = new Map<string, ExternalFileTimes | null>();
+        targets.forEach((path, i) => timesByPath.set(path, results[i] ?? null));
+        applyExternalFileTimes(timesByPath);
+      } catch {
+        // 探测失败：条目保持现状，不打扰用户
+      }
+    },
+    [applyExternalFileTimes],
+  );
+  const focusRefreshInFlightRef = useRef(false);
   const updateStatusHydratedRef = useRef(false);
 
   const isExternal = selectedExternalFile !== null;
@@ -770,7 +851,6 @@ export function MainWindow({
     () => groupExternalFilesByCategory(externalFiles, categories),
     [externalFiles, categories],
   );
-  const uncategorizedExternalFiles = externalByCategory.get("") ?? [];
 
   const categoryGroups = useMemo(() => {
     const extraCounts = new Map<string, number>();
@@ -779,6 +859,42 @@ export function MainWindow({
     }
     return groupNotesByCategory(filteredNotes, categories, extraCounts);
   }, [filteredNotes, categories, externalByCategory]);
+
+  // 侧栏排序方式：config 里出现未知值时回落到默认「最近修改」
+  const sidebarSort = normalizeSidebarSort(settingsConfig?.sidebarSort);
+  // 标题排序用应用自己的界面语言，不用系统语言：和 i18n（syncLanguage）走同一个 resolveAppLocale。
+  // config.locale 保存时前后端都不校验，被手改成非法语言标签时 Intl.Collator 会在 render 里抛 RangeError，
+  // 主窗没有 ErrorBoundary，会直接白屏
+  const titleCollator = useMemo(
+    () => createTitleCollator(resolveAppLocale(settingsConfig?.locale, navigator.language)),
+    [settingsConfig?.locale],
+  );
+
+  // 三个区的排序结果（分类内混排、未分类笔记、顶层外部文件），各自在区内排。
+  // 只发生在派生数据里，不改 notes / externalFiles 的顺序，打开记录的落盘顺序不受影响
+  const sidebarLists = useMemo(() => {
+    const noteItem = (note: NoteMetadata): SidebarListItem => ({ kind: "note", note });
+    const fileItem = (file: ExternalFile): SidebarListItem => ({ kind: "external", file });
+    const sort = (items: SidebarListItem[]) => sortSidebarItems(items, sidebarSort, titleCollator);
+
+    const byCategory = new Map<string, SidebarListItem[]>();
+    let uncategorized: SidebarListItem[] = [];
+    for (const group of categoryGroups) {
+      // 混排只发生在分类体内；未分类笔记区仍然只放笔记（未归类外部文件有单独的顶层区）
+      const files = group.category
+        ? (externalByCategory.get(group.category) ?? []).map(fileItem)
+        : [];
+      const items = sort([...group.notes.map(noteItem), ...files]);
+      if (group.category) byCategory.set(group.category, items);
+      else uncategorized = sort(group.notes.map(noteItem));
+    }
+
+    return {
+      externalRoot: sort((externalByCategory.get("") ?? []).map(fileItem)),
+      uncategorized,
+      byCategory,
+    };
+  }, [categoryGroups, externalByCategory, sidebarSort, titleCollator]);
 
   // 打字时输入框优先响应：预览渲染与字数/字节统计使用延迟值，
   // 连续输入期间 React 会自动合并这些重计算，停顿时再追上
@@ -854,18 +970,34 @@ export function MainWindow({
     async (filePath: string, options: { quiet?: boolean } = {}) => {
       const epoch = loadEpoch.bump();
       try {
-        const [fileContent, mtime] = await Promise.all([
+        // 时间探测与读内容并行：新条目带着时间进列表，避免先沉底再跳上去
+        const [fileContent, mtime, timeResults] = await Promise.all([
           readExternalFile(filePath),
           getFileModifiedTime(filePath),
+          getExternalFileTimes([filePath]).catch(() => [null]),
         ]);
         const displayTitle = externalFileTitle(filePath);
+        const times = timeResults[0] ?? undefined;
 
         setExternalFiles((current) => {
           const existing = current.find((f) => f.id === filePath);
           if (existing) {
-            // 文件回来了就自愈：读成功即清除 missing 标记
-            if (!existing.missing) return current;
-            return current.map((f) => (f.id === filePath ? { ...f, missing: false } : f));
+            // 文件回来了就自愈：读成功即清除 missing 标记；时间没变时保持原对象不触发重渲染
+            if (
+              !existing.missing &&
+              existing.times?.modifiedAt === times?.modifiedAt &&
+              existing.times?.createdAt === times?.createdAt &&
+              (existing.times === undefined) === (times === undefined)
+            ) {
+              return current;
+            }
+            return current.map((f) =>
+              f.id === filePath
+                ? times
+                  ? { ...f, times, missing: undefined }
+                  : { ...f, times: undefined, missing: undefined }
+                : f,
+            );
           }
           return [
             ...current,
@@ -874,6 +1006,7 @@ export function MainWindow({
               title: displayTitle,
               filePath,
               category: "",
+              ...(times ? { times } : {}),
             },
           ];
         });
@@ -893,13 +1026,13 @@ export function MainWindow({
         // quiet（启动恢复上次查看的文件）：找不到只标记不弹提示——它每次启动都会出现，
         // 列表上的标记已经说明了情况；文件在但读不了仍提示原始错误
         if (options.quiet && !(await isExternalFilePresent(filePath))) {
-          setExternalFileMissing(filePath, true);
+          setExternalFileStatus(filePath, { missing: true });
           return;
         }
         showToast(getErrorMessage(error));
       }
     },
-    [loadEpoch, setExternalFileMissing],
+    [loadEpoch, setExternalFileStatus],
   );
 
   useEffect(() => {
@@ -968,14 +1101,9 @@ export function MainWindow({
         // 上面两步（选中第一篇笔记 / 恢复上次的外部文件）必须先完成
         if (!cancelled && normalizedHistory) {
           setHistoryReady(true);
-          // 不等待地启动存在性探测：不阻塞加载态，断开的网络路径可能要等很久
-          void Promise.all(
-            normalizedHistory.files.map(async (entry) => {
-              const present = await isExternalFilePresent(entry.path);
-              if (cancelled) return;
-              setExternalFileMissing(entry.path, !present);
-            }),
-          ).catch(() => undefined);
+          // 不等待地启动批量探测：一次调用同时拿到存在性和排序时间，
+          // 不阻塞加载态，断开的网络路径可能要等很久
+          void refreshExternalFileTimes(normalizedHistory.files.map((entry) => entry.path));
         }
       } catch (error) {
         if (!cancelled) showToast(getErrorMessage(error));
@@ -988,7 +1116,13 @@ export function MainWindow({
     return () => {
       cancelled = true;
     };
-  }, [applyNote, clearCurrentNote, syncDefaultViewMode, loadExternalFile, setExternalFileMissing]);
+  }, [
+    applyNote,
+    clearCurrentNote,
+    syncDefaultViewMode,
+    loadExternalFile,
+    refreshExternalFileTimes,
+  ]);
 
   // 外部文件打开记录落盘：从状态反推要存的内容，与磁盘基准一致就跳过写入
   // （启动后什么都没变时不会有任何写入，missing 标记变化也不会，因为它不持久化）
@@ -1195,10 +1329,17 @@ export function MainWindow({
   useEffect(() => {
     function handleFocus() {
       void refreshNotes();
+      // 回窗口时批量刷新外部文件时间：断开的网络路径上 stat 很慢，
+      // 带进行中标记，上一次没回来不发下一次，避免快速切换窗口时堆积
+      if (focusRefreshInFlightRef.current) return;
+      focusRefreshInFlightRef.current = true;
+      void refreshExternalFileTimes().then(() => {
+        focusRefreshInFlightRef.current = false;
+      });
     }
     window.addEventListener("focus", handleFocus);
     return () => window.removeEventListener("focus", handleFocus);
-  }, [refreshNotes]);
+  }, [refreshNotes, refreshExternalFileTimes]);
 
   useEffect(() => {
     const onResize = () => setSettingsOverlay(window.innerWidth < 1080);
@@ -1311,31 +1452,39 @@ export function MainWindow({
       try {
         const mtime = await getFileModifiedTime(selectedExternalFile.filePath);
         if (selectedIdRef.current !== selectedExternalFile.id) return;
-        // 探测成功：之前标过「找不到」的条目自愈
-        setExternalFileMissing(selectedExternalFile.id, false);
+        // 探测成功：之前标过「找不到」的条目自愈。
+        // 注意：这里的 mtime 只喂 externalFileMtimeRef（外部改动检测），
+        // 列表排序时间走 refreshExternalFileTimes，两条命令的毫秒格式不同不能混用
+        setExternalFileStatus(selectedExternalFile.id, { missing: false });
         if (mtime !== externalFileMtimeRef.current) {
           externalFileMtimeRef.current = mtime;
+          // 发现外部改动：时间也变了，立即刷新让「最近修改」下移到前面
+          void refreshExternalFileTimes([selectedExternalFile.filePath]);
           const fileContent = await readExternalFile(selectedExternalFile.filePath);
           if (selectedIdRef.current !== selectedExternalFile.id) return;
           contentValueRef.current = fileContent;
           saveStateRef.current = "saved";
           setContent(fileContent);
           setSaveState("saved");
+        } else if (!selectedExternalFile.times) {
+          // 条目还没有时间（刚自愈 / 启动批量探测没覆盖到）：补一次
+          void refreshExternalFileTimes([selectedExternalFile.filePath]);
         }
       } catch {
         // 运行中文件消失（删除/不可访问）：标记找不到，内容仍留在编辑器里。
         // 落盘历史里没有 missing，任何路径都不删记录
-        setExternalFileMissing(selectedExternalFile.id, true);
+        setExternalFileStatus(selectedExternalFile.id, { missing: true });
       }
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [selectedExternalFile, setExternalFileMissing]);
+  }, [selectedExternalFile, setExternalFileStatus, refreshExternalFileTimes]);
 
   useEffect(() => {
     function closeMenus() {
       setNoteMenuClosing(true);
       setCategoryMenuClosing(true);
+      setSortMenuClosing(true);
     }
 
     function handleKeyDown(event: KeyboardEvent) {
@@ -1372,6 +1521,15 @@ export function MainWindow({
   }, [categoryMenuClosing, categoryMenu]);
 
   useEffect(() => {
+    if (!sortMenuClosing || !sortMenu) return;
+    const timer = window.setTimeout(() => {
+      setSortMenu(null);
+      setSortMenuClosing(false);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [sortMenuClosing, sortMenu]);
+
+  useEffect(() => {
     if (!categoryMenuHoverSuppressed || !categoryMenu) return;
     const releaseHover = () => setCategoryMenuHoverSuppressed(false);
     window.addEventListener("mousemove", releaseHover, { once: true });
@@ -1400,6 +1558,12 @@ export function MainWindow({
     const frame = requestAnimationFrame(() => focusFirstMenuItem(categoryMenuRef.current));
     return () => cancelAnimationFrame(frame);
   }, [categoryMenu, categoryMenuClosing, categoryMenuConfirmDelete]);
+
+  useEffect(() => {
+    if (!sortMenu || sortMenuClosing) return;
+    const frame = requestAnimationFrame(() => focusFirstMenuItem(sortMenuRef.current));
+    return () => cancelAnimationFrame(frame);
+  }, [sortMenu, sortMenuClosing]);
 
   const performSave = useCallback(
     async (force: boolean): Promise<boolean> => {
@@ -1435,8 +1599,10 @@ export function MainWindow({
             externalFileMtimeRef.current = mtime;
           }
           // 保存会重建被删掉的文件（save_external_file 里有 create_dir_all），
-          // 而轮询在保存后 2 秒内是跳过的，这里主动清掉「找不到」标记
-          setExternalFileMissing(externalFile.id, false);
+          // 而轮询在保存后 2 秒内是跳过的，这里主动清掉「找不到」标记；
+          // 刷新时间让它在「最近修改」下像笔记一样移到前面
+          setExternalFileStatus(externalFile.id, { missing: false });
+          void refreshExternalFileTimes([externalFile.filePath]);
           lastExternalSaveRef.current = Date.now();
           settleSaveState(contentValueRef.current === contentSnapshot ? "saved" : "dirty");
         } else {
@@ -1458,7 +1624,7 @@ export function MainWindow({
         return false;
       }
     },
-    [replaceNoteMetadata, setExternalFileMissing],
+    [replaceNoteMetadata, setExternalFileStatus, refreshExternalFileTimes],
   );
 
   const saveCurrentNote = useCallback(
@@ -1742,13 +1908,14 @@ export function MainWindow({
     setIsLoading(true);
     const epoch = loadEpoch.bump();
     try {
-      const [fileContent, mtime] = await Promise.all([
+      const [fileContent, mtime, timeResults] = await Promise.all([
         readExternalFile(file.filePath),
         getFileModifiedTime(file.filePath),
+        getExternalFileTimes([file.filePath]).catch(() => [null]),
       ]);
       if (!loadEpoch.isCurrent(epoch)) return;
-      // 读成功即清除「找不到」标记：文件回来了就自愈
-      setExternalFileMissing(id, false);
+      // 读成功即清除「找不到」标记：文件回来了就自愈，并带上最新的排序时间
+      setExternalFileStatus(id, { missing: false, times: timeResults[0] ?? null });
       selectedIdRef.current = id;
       titleValueRef.current = file.title;
       contentValueRef.current = fileContent;
@@ -1765,7 +1932,7 @@ export function MainWindow({
       if (await isExternalFilePresent(file.filePath)) {
         showToast(getErrorMessage(error));
       } else {
-        setExternalFileMissing(id, true);
+        setExternalFileStatus(id, { missing: true });
         showToast(
           t("errors.externalFileNotFound", {
             path: file.filePath,
@@ -1950,6 +2117,66 @@ export function MainWindow({
     setNoteMenuClosing(true);
   };
 
+  /* 侧栏排序菜单：按钮锚定弹出、三选一（menuitemradio）、Esc 关闭后焦点回按钮 */
+
+  const sortMenuOpenerRef = useRef<HTMLElement | null>(null);
+
+  const toggleSortMenu = (event: MouseEvent<HTMLElement>) => {
+    if (sortMenu) {
+      setSortMenuClosing(true);
+      return;
+    }
+    sortMenuOpenerRef.current = event.currentTarget;
+    const rect = event.currentTarget.getBoundingClientRect();
+    setSortMenuClosing(false);
+    setSortMenu({ x: rect.left, y: rect.bottom + 4 });
+  };
+
+  const closeSortMenuFromKeyboard = () => {
+    const opener = sortMenuOpenerRef.current;
+    sortMenuOpenerRef.current = null;
+    if (opener?.isConnected) opener.focus();
+    setSortMenuClosing(true);
+  };
+
+  const sidebarSortOptions = useMemo(
+    () =>
+      [
+        {
+          mode: "updatedAt" as SidebarSortMode,
+          label: t("main.sidebar.sortUpdatedAt", { defaultValue: "最近修改" }),
+        },
+        {
+          mode: "createdAt" as SidebarSortMode,
+          label: t("main.sidebar.sortCreatedAt", { defaultValue: "创建时间" }),
+        },
+        {
+          mode: "title" as SidebarSortMode,
+          label: t("main.sidebar.sortTitle", { defaultValue: "标题" }),
+        },
+      ] satisfies { mode: SidebarSortMode; label: string }[],
+    [t],
+  );
+
+  // settingsConfig 还没就绪时先拉一次（做法同 handleOpenSettings），再写回 config
+  const handleSidebarSortChange = async (mode: SidebarSortMode) => {
+    setSortMenuClosing(true);
+    let config = settingsConfig;
+    if (!config) {
+      try {
+        config = await getConfig();
+        setSettingsConfig(config);
+        setSavedDataDir(config.dataDir);
+        syncDefaultViewMode(config);
+      } catch (error) {
+        showToast(getErrorMessage(error));
+        return;
+      }
+    }
+    if (normalizeSidebarSort(config.sidebarSort) === mode) return;
+    handleSettingsChange({ ...config, sidebarSort: mode });
+  };
+
   // ↑/↓ 在可见笔记项间移动焦点（跨分类分组），Enter 打开笔记，Shift+F10 / ContextMenu 键唤出右键菜单
   const handleNoteKeyDown = (e: React.KeyboardEvent<HTMLDivElement>, noteId: string) => {
     handleNoteItemKey(e, {
@@ -2087,7 +2314,8 @@ export function MainWindow({
   const dragOverExternalRoot = dragItem?.kind === "external" && overZone?.kind === "externalRoot";
 
   // 外部文件条目在两处复用：顶层「外部文件」区与分类体内。
-  // variant 区分两种尺寸：顶层 rounded-xl，分类内和分类里的笔记对齐
+  // variant 区分两种尺寸：顶层 rounded-xl，分类内和分类里的笔记对齐。
+  // key 带类型前缀：混排后与笔记的 UUID id 同一个列表，避免路径撞 key
   const renderExternalFileItem = (file: ExternalFile, variant: "root" | "category") => {
     const isSelected = file.id === selectedId;
     const isHovered = file.id === hoveredId;
@@ -2096,7 +2324,7 @@ export function MainWindow({
 
     return (
       <button
-        key={file.id}
+        key={`file:${file.id}`}
         data-external-file="true"
         data-external-file-missing={isMissing ? "true" : undefined}
         data-drag-kind="external"
@@ -2174,6 +2402,72 @@ export function MainWindow({
       </button>
     );
   };
+
+  // 笔记条目在两处复用（未分类区与分类体内），与 renderExternalFileItem 同一套 variant 尺寸规则：
+  // 顶层 rounded-xl，分类内 rounded-lg mx-1
+  const renderNoteItem = (note: NoteMetadata, variant: "root" | "category") => {
+    const isSelected = note.id === selectedId;
+    const isHovered = note.id === hoveredId;
+    const inCategory = variant === "category";
+
+    return (
+      <div
+        key={`note:${note.id}`}
+        tabIndex={0}
+        data-note-item="true"
+        data-drag-kind="note"
+        data-drag-id={note.id}
+        onClick={() => void handleSelectNote(note.id)}
+        onKeyDown={(e) => handleNoteKeyDown(e, note.id)}
+        onContextMenu={(event) => handleOpenNoteMenu(event, { kind: "note", id: note.id })}
+        onMouseEnter={() => setHoveredId(note.id)}
+        onMouseLeave={() => setHoveredId(null)}
+        className={`w-full text-left transition-colors duration-[600ms] cursor-pointer group relative select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bamboo/50 ${
+          inCategory ? "rounded-lg mx-1 px-2.5 py-2" : "rounded-xl px-3 py-2.5"
+        } ${isSelected ? "bg-bamboo-mist/70" : isHovered ? "bg-paper-warm/70" : "bg-transparent"}`}
+        style={inCategory ? { width: "calc(100% - 8px)" } : undefined}
+      >
+        <div
+          className={`absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r-full bg-bamboo/60 transition-all duration-[600ms] ${
+            isSelected ? "h-5 opacity-100" : "h-0 opacity-0"
+          }`}
+        />
+        <div className="flex items-baseline justify-between mb-0.5">
+          <span
+            className={`text-[13px] font-display font-medium truncate pr-2 transition-colors ${
+              isSelected ? "text-bamboo" : "text-ink-soft"
+            }`}
+          >
+            {getDisplayTitle(note, t)}
+          </span>
+          <span className="text-[10px] text-ink-ghost font-mono tabular-nums shrink-0">
+            {formatShortDate(note.updatedAt)}
+          </span>
+        </div>
+        <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors">
+          {note.preview || t("common.blankNote", { defaultValue: "空白笔记" })}
+        </p>
+        <div className="flex items-center gap-2 mt-1">
+          <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
+            {formatTime(note.updatedAt)}
+          </span>
+          <span className="text-[10px] text-ink-ghost/40">·</span>
+          <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
+            {t("common.wordCount", {
+              count: note.wordCount,
+              defaultValue: "{{count}} 字",
+            })}
+          </span>
+        </div>
+      </div>
+    );
+  };
+
+  // 混排列表的条目分发：按 kind 落到两个 render 函数
+  const renderSidebarItem = (item: SidebarListItem, variant: "root" | "category") =>
+    item.kind === "note"
+      ? renderNoteItem(item.note, variant)
+      : renderExternalFileItem(item.file, variant);
 
   const handleCreateCategory = async () => {
     const name = categoryInputValue.trim();
@@ -2958,30 +3252,61 @@ export function MainWindow({
                       })}`
                     : ""}
                 </span>
-                <button
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    if (showCategoryInput && categoryInputValue.trim()) {
-                      void handleCreateCategory();
-                      return;
-                    }
-                    setShowCategoryInput(true);
-                  }}
-                  className="text-[10px] text-ink-ghost hover:text-bamboo transition-colors cursor-pointer"
-                  title={t("main.category.new", { defaultValue: "新建分类" })}
-                >
-                  <svg
-                    width="12"
-                    height="12"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2.5"
-                    strokeLinecap="round"
+                <span className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      // 按钮自身不冒泡给 document mousedown：点按钮时菜单不先被关掉
+                      e.stopPropagation();
+                    }}
+                    onClick={toggleSortMenu}
+                    aria-haspopup="menu"
+                    aria-expanded={sortMenu !== null && !sortMenuClosing}
+                    title={t("main.sidebar.sort", { defaultValue: "排序" })}
+                    className="text-[10px] text-ink-ghost hover:text-bamboo transition-colors cursor-pointer"
                   >
-                    <path d="M12 5v14M5 12h14" />
-                  </svg>
-                </button>
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="m21 16-4 4-4-4" />
+                      <path d="M17 20V4" />
+                      <path d="m3 8 4-4 4 4" />
+                      <path d="M7 4v16" />
+                    </svg>
+                  </button>
+                  <button
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (showCategoryInput && categoryInputValue.trim()) {
+                        void handleCreateCategory();
+                        return;
+                      }
+                      setShowCategoryInput(true);
+                    }}
+                    className="text-[10px] text-ink-ghost hover:text-bamboo transition-colors cursor-pointer"
+                    title={t("main.category.new", { defaultValue: "新建分类" })}
+                  >
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                    >
+                      <path d="M12 5v14M5 12h14" />
+                    </svg>
+                  </button>
+                </span>
               </div>
 
               {showCategoryInput && (
@@ -3023,9 +3348,7 @@ export function MainWindow({
                       >
                         {t("main.externalFiles.title", { defaultValue: "外部文件" })}
                       </div>
-                      {uncategorizedExternalFiles.map((file) =>
-                        renderExternalFileItem(file, "root"),
-                      )}
+                      {sidebarLists.externalRoot.map((item) => renderSidebarItem(item, "root"))}
                     </div>
                   )}
 
@@ -3039,74 +3362,17 @@ export function MainWindow({
                             dragOverCategory === "" ? "bg-bamboo/10 ring-1 ring-bamboo/20" : ""
                           }`}
                         >
-                          {group.notes.map((note) => {
-                            const isSelected = note.id === selectedId;
-                            const isHovered = note.id === hoveredId;
-                            return (
-                              <div
-                                key={note.id}
-                                tabIndex={0}
-                                data-note-item="true"
-                                data-drag-kind="note"
-                                data-drag-id={note.id}
-                                onClick={() => void handleSelectNote(note.id)}
-                                onKeyDown={(e) => handleNoteKeyDown(e, note.id)}
-                                onContextMenu={(event) =>
-                                  handleOpenNoteMenu(event, { kind: "note", id: note.id })
-                                }
-                                onMouseEnter={() => setHoveredId(note.id)}
-                                onMouseLeave={() => setHoveredId(null)}
-                                className={`w-full text-left rounded-xl px-3 py-2.5 transition-colors duration-[600ms] cursor-pointer group relative select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bamboo/50 ${
-                                  isSelected
-                                    ? "bg-bamboo-mist/70"
-                                    : isHovered
-                                      ? "bg-paper-warm/70"
-                                      : "bg-transparent"
-                                }`}
-                              >
-                                <div
-                                  className={`absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r-full bg-bamboo/60 transition-all duration-[600ms] ${
-                                    isSelected ? "h-5 opacity-100" : "h-0 opacity-0"
-                                  }`}
-                                />
-                                <div className="flex items-baseline justify-between mb-0.5">
-                                  <span
-                                    className={`text-[13px] font-display font-medium truncate pr-2 transition-colors ${
-                                      isSelected ? "text-bamboo" : "text-ink-soft"
-                                    }`}
-                                  >
-                                    {getDisplayTitle(note, t)}
-                                  </span>
-                                  <span className="text-[10px] text-ink-ghost font-mono tabular-nums shrink-0">
-                                    {formatShortDate(note.updatedAt)}
-                                  </span>
-                                </div>
-                                <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors">
-                                  {note.preview ||
-                                    t("common.blankNote", { defaultValue: "空白笔记" })}
-                                </p>
-                                <div className="flex items-center gap-2 mt-1">
-                                  <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                    {formatTime(note.updatedAt)}
-                                  </span>
-                                  <span className="text-[10px] text-ink-ghost/40">·</span>
-                                  <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                    {t("common.wordCount", {
-                                      count: note.wordCount,
-                                      defaultValue: "{{count}} 字",
-                                    })}
-                                  </span>
-                                </div>
-                              </div>
-                            );
-                          })}
+                          {sidebarLists.uncategorized.map((item) =>
+                            renderSidebarItem(item, "root"),
+                          )}
                         </div>
                       );
                     }
 
                     const isCollapsed = collapsedCategories.has(group.category);
-                    // 归入该分类的外部文件：显示在笔记前面，头部数量与「空文件夹」占位都把它算进去
-                    const groupExternalFiles = externalByCategory.get(group.category) ?? [];
+                    // 混排后的分类内容（笔记 + 外部文件按同一比较器排序）；
+                    // 头部数量与「空文件夹」占位都把外部文件算进去
+                    const groupItems = sidebarLists.byCategory.get(group.category) ?? [];
 
                     return (
                       // 落点标记放在分组外层：一个属性同时覆盖分类头和分类体（含收起时的头部）
@@ -3184,7 +3450,7 @@ export function MainWindow({
                             </span>
                           )}
                           <span className="text-[9px] text-bamboo/40 font-mono ml-auto shrink-0">
-                            {group.notes.length + groupExternalFiles.length}
+                            {groupItems.length}
                           </span>
                         </div>
 
@@ -3196,82 +3462,11 @@ export function MainWindow({
                           data-category-collapsed={isCollapsed ? "true" : undefined}
                         >
                           <div className="category-body-inner bg-bamboo/[0.03] border border-t-0 border-bamboo/10 rounded-b-lg pb-1 pt-1">
-                            {groupExternalFiles.map((file) =>
-                              renderExternalFileItem(file, "category"),
-                            )}
-                            {group.notes.length === 0 ? (
-                              groupExternalFiles.length === 0 ? (
-                                <div className="px-3 py-3 text-center text-[11px] text-ink-ghost/50">
-                                  {t("main.category.emptyFolder", { defaultValue: "空文件夹" })}
-                                </div>
-                              ) : null
-                            ) : (
-                              group.notes.map((note) => {
-                                const isSelected = note.id === selectedId;
-                                const isHovered = note.id === hoveredId;
-
-                                return (
-                                  <div
-                                    key={note.id}
-                                    tabIndex={0}
-                                    data-note-item="true"
-                                    data-drag-kind="note"
-                                    data-drag-id={note.id}
-                                    onClick={() => void handleSelectNote(note.id)}
-                                    onKeyDown={(e) => handleNoteKeyDown(e, note.id)}
-                                    onContextMenu={(event) =>
-                                      handleOpenNoteMenu(event, { kind: "note", id: note.id })
-                                    }
-                                    onMouseEnter={() => setHoveredId(note.id)}
-                                    onMouseLeave={() => setHoveredId(null)}
-                                    className={`w-full text-left rounded-lg mx-1 px-2.5 py-2 transition-colors duration-[600ms] cursor-pointer group relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bamboo/50 ${
-                                      isSelected
-                                        ? "bg-bamboo-mist/70"
-                                        : isHovered
-                                          ? "bg-paper-warm/70"
-                                          : "bg-transparent"
-                                    }`}
-                                    style={{ width: "calc(100% - 8px)" }}
-                                  >
-                                    <div
-                                      className={`absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r-full bg-bamboo/60 transition-all duration-[600ms] ${
-                                        isSelected ? "h-5 opacity-100" : "h-0 opacity-0"
-                                      }`}
-                                    />
-
-                                    <div className="flex items-baseline justify-between mb-0.5">
-                                      <span
-                                        className={`text-[13px] font-display font-medium truncate pr-2 transition-colors ${
-                                          isSelected ? "text-bamboo" : "text-ink-soft"
-                                        }`}
-                                      >
-                                        {getDisplayTitle(note, t)}
-                                      </span>
-                                      <span className="text-[10px] text-ink-ghost font-mono tabular-nums shrink-0">
-                                        {formatShortDate(note.updatedAt)}
-                                      </span>
-                                    </div>
-
-                                    <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors">
-                                      {note.preview ||
-                                        t("common.blankNote", { defaultValue: "空白笔记" })}
-                                    </p>
-
-                                    <div className="flex items-center gap-2 mt-1">
-                                      <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                        {formatTime(note.updatedAt)}
-                                      </span>
-                                      <span className="text-[10px] text-ink-ghost/40">·</span>
-                                      <span className="text-[10px] text-ink-ghost/60 font-mono tabular-nums">
-                                        {t("common.wordCount", {
-                                          count: note.wordCount,
-                                          defaultValue: "{{count}} 字",
-                                        })}
-                                      </span>
-                                    </div>
-                                  </div>
-                                );
-                              })
+                            {groupItems.map((item) => renderSidebarItem(item, "category"))}
+                            {groupItems.length === 0 && (
+                              <div className="px-3 py-3 text-center text-[11px] text-ink-ghost/50">
+                                {t("main.category.emptyFolder", { defaultValue: "空文件夹" })}
+                              </div>
                             )}
                           </div>
                         </div>
@@ -3941,7 +4136,56 @@ export function MainWindow({
         </div>
       )}
 
-      {/* 拖拽浮层：位置由 useListDrag 直接改 style（初始放在视口外，首个 pointermove 才落位） */}
+      {sortMenu && (
+        <div
+          ref={sortMenuRef}
+          role="menu"
+          tabIndex={-1}
+          aria-label={t("main.sidebar.sort", { defaultValue: "排序" })}
+          className={`popup-menu fixed z-[9999] min-w-[140px] py-1.5 bg-cloud/95 backdrop-blur-sm border border-paper-deep/50 rounded-lg overflow-x-hidden overflow-y-auto select-none ${sortMenuClosing ? "animate-menu-exit" : "animate-menu-enter"}`}
+          style={{
+            left: sortMenuPosition?.x ?? sortMenu.x,
+            top: sortMenuPosition?.y ?? sortMenu.y,
+            maxWidth: `calc(100vw - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
+            maxHeight: `calc(100vh - ${POPUP_VIEWPORT_MARGIN * 2}px)`,
+          }}
+          onMouseDown={(event) => event.stopPropagation()}
+          onKeyDown={(e) => {
+            if (handleMenuKeyDown(e.currentTarget, e.key, closeSortMenuFromKeyboard)) {
+              e.preventDefault();
+            }
+          }}
+        >
+          {sidebarSortOptions.map((option, index) => (
+            <button
+              key={option.mode}
+              role="menuitemradio"
+              aria-checked={sidebarSort === option.mode}
+              onClick={() => void handleSidebarSortChange(option.mode)}
+              className={`w-full flex items-center justify-between px-3 py-1.5 text-[12px] font-body transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-bamboo/50 text-ink-soft hover:bg-bamboo-mist/60 hover:text-bamboo ${
+                index > 0 ? "border-t border-paper-deep/20" : ""
+              }`}
+            >
+              <span>{option.label}</span>
+              {sidebarSort === option.mode && (
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className="text-bamboo shrink-0"
+                >
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
       {dragItem && (
         <div
           ref={ghostRef}

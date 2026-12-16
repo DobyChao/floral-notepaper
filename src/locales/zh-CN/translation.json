@@ -128,7 +128,11 @@
       "clearSearch": "清空搜索",
       "importMarkdown": "导入 Markdown",
       "newNote": "新建笔记",
-      "searchPlaceholder": "搜索笔记…"
+      "searchPlaceholder": "搜索笔记…",
+      "sort": "排序",
+      "sortCreatedAt": "创建时间",
+      "sortTitle": "标题",
+      "sortUpdatedAt": "最近修改"
     },
     "images": {
       "cleanUnused": "清理未使用图片",

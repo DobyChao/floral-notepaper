@@ -1,5 +1,8 @@
 export type ViewMode = "edit" | "split" | "preview" | "live";
 
+// 侧栏排序方式：写入 config.json（sidebarSort），默认「最近修改」
+export type SidebarSortMode = "updatedAt" | "createdAt" | "title";
+
 export type ThemeOption = "light" | "dark" | "system";
 
 export type TileColorMode = "system" | "custom";
@@ -24,6 +27,7 @@ export interface AppConfig {
   rememberSurfaceSize: boolean;
   tileCtrlClose: boolean;
   notepadEscClose: boolean;
+  sidebarSort: SidebarSortMode;
   tileDoubleClickToEdit: boolean;
   tileSaveReturnsToPin: boolean;
   tileRenderMarkdown: boolean;

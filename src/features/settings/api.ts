@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { AppConfig, ViewMode } from "./types";
+import type { AppConfig, SidebarSortMode, ViewMode } from "./types";
 
 export interface ShortcutCheckResult {
   available: boolean;
@@ -49,6 +49,15 @@ export function normalizeViewMode(value: string): ViewMode {
   }
 
   return "split";
+}
+
+// 后端不做校验（和 theme、defaultViewMode 一致），未知值 / 缺字段在这里回落到默认「最近修改」
+export function normalizeSidebarSort(value: unknown): SidebarSortMode {
+  if (value === "updatedAt" || value === "createdAt" || value === "title") {
+    return value;
+  }
+
+  return "updatedAt";
 }
 
 // AppConfig 的字段都是原始值，逐字段比较即精确比较。
