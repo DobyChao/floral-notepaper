@@ -1,6 +1,6 @@
 import { t, type TFunction } from "i18next";
 import { invoke } from "@tauri-apps/api/core";
-import type { Note, NoteMetadata, SaveNoteRequest } from "./types";
+import type { ExternalFileHistory, Note, NoteMetadata, SaveNoteRequest } from "./types";
 
 interface SerializedAppError {
   code?: unknown;
@@ -65,6 +65,14 @@ export function deleteCategory(name: string): Promise<void> {
 
 export function readExternalFile(path: string): Promise<string> {
   return invoke("read_external_file", { path });
+}
+
+export function loadExternalFileHistory(): Promise<ExternalFileHistory> {
+  return invoke("external_file_history_get");
+}
+
+export function saveExternalFileHistory(history: ExternalFileHistory): Promise<void> {
+  return invoke("external_file_history_save", { history });
 }
 
 export function saveExternalFile(path: string, content: string): Promise<void> {

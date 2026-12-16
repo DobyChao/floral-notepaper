@@ -47,6 +47,7 @@
     "categoryNotFound": "分类「{{category}}」不存在",
     "desktopConfig": "桌面配置更新失败",
     "duplicateShortcut": "显示/隐藏窗口快捷键不能与呼出小窗快捷键重复",
+    "externalFileNotFound": "找不到文件：{{path}}",
     "imagePasteFailed": "图片粘贴失败",
     "imageTooLarge": "图片文件过大（上限 20 MB）",
     "linkNoteNotFound": "找不到链接的笔记：{{title}}",
@@ -106,6 +107,7 @@
       "label": "外部文件 · {{path}}"
     },
     "externalFiles": {
+      "missing": "找不到",
       "remove": "从列表移除",
       "title": "外部文件"
     },
