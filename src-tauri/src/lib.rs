@@ -91,6 +91,23 @@ fn get_file_modified_time(path: String) -> Result<f64, AppError> {
     Ok(duration.as_secs_f64() * 1000.0)
 }
 
+/// 批量读取外部文件自身的修改 / 创建时间（毫秒），供侧栏排序使用。
+/// 结果与 paths 按下标对齐，取不到的条目为 null。必须保持 async +
+/// spawn_blocking：批量 stat 可能碰到断开的网络路径，不带 async 的命令会在
+/// IPC 回调里内联执行，卡住整个消息处理。
+#[tauri::command]
+async fn external_file_times(
+    paths: Vec<String>,
+) -> Result<Vec<Option<external_files::ExternalFileTimes>>, AppError> {
+    tauri::async_runtime::spawn_blocking(move || external_files::read_times_batch(&paths))
+        .await
+        .map_err(|error| AppError {
+            code: "io".into(),
+            message: format!("external_file_times task failed: {error}"),
+            details: Default::default(),
+        })
+}
+
 #[tauri::command]
 fn save_external_file(path: String, content: String) -> Result<(), AppError> {
     if let Some(parent) = PathBuf::from(&path).parent() {
@@ -491,6 +508,7 @@ pub fn run() {
             read_external_file,
             save_external_file,
             get_file_modified_time,
+            external_file_times,
             categories_list,
             categories_create,
             categories_rename,

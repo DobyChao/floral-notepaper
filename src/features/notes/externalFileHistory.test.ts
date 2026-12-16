@@ -156,6 +156,23 @@ describe("history <-> externalFiles conversion", () => {
     expect(JSON.parse(JSON.stringify(history.files[0]))).toStrictEqual({ path: "D:\\Notes\\a.md" });
   });
 
+  test("never carries the runtime times probe into history either", () => {
+    const files: ExternalFile[] = [
+      {
+        id: "D:\\Notes\\a.md",
+        title: "a",
+        filePath: "D:\\Notes\\a.md",
+        category: "",
+        times: { modifiedAt: 1700000000000, createdAt: 1690000000000 },
+      },
+    ];
+    const history = externalFilesToHistory(files, null);
+    expect(JSON.parse(JSON.stringify(history))).toStrictEqual({
+      files: [{ path: "D:\\Notes\\a.md" }],
+      lastSelected: null,
+    });
+  });
+
   test("yields null lastSelected when the selection is not an external file", () => {
     const files = historyToExternalFiles(normalizeExternalFileHistory(diskHistory));
     expect(externalFilesToHistory(files, "note-1").lastSelected).toBeNull();

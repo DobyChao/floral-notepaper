@@ -1,6 +1,12 @@
 import { t, type TFunction } from "i18next";
 import { invoke } from "@tauri-apps/api/core";
-import type { ExternalFileHistory, Note, NoteMetadata, SaveNoteRequest } from "./types";
+import type {
+  ExternalFileHistory,
+  ExternalFileTimes,
+  Note,
+  NoteMetadata,
+  SaveNoteRequest,
+} from "./types";
 
 interface SerializedAppError {
   code?: unknown;
@@ -81,6 +87,28 @@ export function saveExternalFile(path: string, content: string): Promise<void> {
 
 export function getFileModifiedTime(path: string): Promise<number> {
   return invoke("get_file_modified_time", { path });
+}
+
+/**
+ * 批量读取外部文件的修改 / 创建时间（毫秒），结果与 paths 按下标对齐。
+ * 返回值做防御性归一：长度不对或条目格式不对时该条按 null 处理，
+ * 只用于排序，坏数据不能把列表渲染打断
+ */
+export async function getExternalFileTimes(paths: string[]): Promise<(ExternalFileTimes | null)[]> {
+  if (paths.length === 0) return [];
+  const raw = (await invoke("external_file_times", { paths })) as unknown;
+  if (!Array.isArray(raw) || raw.length !== paths.length) {
+    return paths.map(() => null);
+  }
+  return raw.map((entry) => {
+    if (typeof entry !== "object" || entry === null) return null;
+    const { modifiedAt, createdAt } = entry as Record<string, unknown>;
+    if (typeof modifiedAt !== "number" || !Number.isFinite(modifiedAt)) return null;
+    return {
+      modifiedAt,
+      createdAt: typeof createdAt === "number" && Number.isFinite(createdAt) ? createdAt : null,
+    };
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

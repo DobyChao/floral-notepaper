@@ -6,6 +6,7 @@ import {
   chooseDataDirectory,
   getConfig,
   isSameConfig,
+  normalizeSidebarSort,
   normalizeViewMode,
   saveConfig,
 } from "./api";
@@ -48,6 +49,7 @@ describe("settings api", () => {
       rememberSurfaceSize: true,
       tileCtrlClose: true,
       notepadEscClose: true,
+      sidebarSort: "updatedAt",
       tileDoubleClickToEdit: false,
       tileSaveReturnsToPin: false,
       toggleVisibilityShortcut: "",
@@ -87,6 +89,7 @@ describe("settings api", () => {
       rememberSurfaceSize: true,
       tileCtrlClose: true,
       notepadEscClose: true,
+      sidebarSort: "title",
       tileDoubleClickToEdit: true,
       tileSaveReturnsToPin: true,
       toggleVisibilityShortcut: "",
@@ -127,6 +130,15 @@ describe("settings api", () => {
     expect(normalizeViewMode("preview")).toBe("preview");
     expect(normalizeViewMode("live")).toBe("live");
     expect(normalizeViewMode("unknown")).toBe("split");
+  });
+
+  test("normalizeSidebarSort keeps valid modes and falls back to updatedAt", () => {
+    expect(normalizeSidebarSort("updatedAt")).toBe("updatedAt");
+    expect(normalizeSidebarSort("createdAt")).toBe("createdAt");
+    expect(normalizeSidebarSort("title")).toBe("title");
+    expect(normalizeSidebarSort("unknown")).toBe("updatedAt");
+    expect(normalizeSidebarSort(undefined)).toBe("updatedAt");
+    expect(normalizeSidebarSort(null)).toBe("updatedAt");
   });
 
   test("compares configs field by field so echoed payloads can be skipped", () => {

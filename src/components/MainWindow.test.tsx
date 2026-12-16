@@ -18,6 +18,11 @@ let historyDisk: { files: { path: string; category?: string }[]; lastSelected: s
 let filesOnDisk: Record<string, string>;
 let startupFile: string | null;
 let failHistoryGet: boolean;
+// external_file_times 的「磁盘时间」：未显式给出的文件按存在处理，返回一个固定值，
+// 让默认排序下的并列确定（并列规则：笔记在前、id 升序）
+let fileTimesDisk: Record<string, { modifiedAt: number; createdAt: number | null }>;
+// config_save 的写入目标：config_get 从它读，用来模拟重启后读回排序等配置
+let configDisk: AppConfig;
 // categories_list 的返回值：改名 / 删除分类的用例要先改这里再触发操作，模拟后端的真实副作用
 let categoryList: string[];
 const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
@@ -64,6 +69,7 @@ const config: AppConfig = {
   rememberSurfaceSize: true,
   tileCtrlClose: true,
   notepadEscClose: true,
+  sidebarSort: "updatedAt",
   tileDoubleClickToEdit: true,
   tileSaveReturnsToPin: false,
   tileRenderMarkdown: true,
@@ -299,6 +305,8 @@ beforeEach(async () => {
   filesOnDisk = {};
   startupFile = null;
   failHistoryGet = false;
+  fileTimesDisk = {};
+  configDisk = { ...config };
   categoryList = [...categories];
   eventHandlers.clear();
   tauri.invoke.mockClear();
@@ -311,9 +319,10 @@ beforeEach(async () => {
   tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     switch (command) {
       case "config_get":
-        return config;
+        return configDisk;
       case "config_save":
-        return args?.config;
+        configDisk = args?.config as AppConfig;
+        return configDisk;
       case "global_shortcut_check":
         return { available: true, conflictType: "none", message: "" };
       case "notes_list":
@@ -348,6 +357,13 @@ beforeEach(async () => {
         const path = String(args?.path);
         if (!(path in filesOnDisk)) throw new Error(`file not found: ${path}`);
         return 1000;
+      }
+      case "external_file_times": {
+        const paths = (args?.paths ?? []) as string[];
+        return paths.map((path) => {
+          if (!(path in filesOnDisk)) return null;
+          return fileTimesDisk[path] ?? { modifiedAt: 1000, createdAt: 1000 };
+        });
       }
       case "save_external_file":
         filesOnDisk[String(args?.path)] = String(args?.content);
@@ -1250,5 +1266,211 @@ describe("external file categories", () => {
     await dragAToZone(() => categoryZone("归档"));
     expect(invokeCalls("notes_move_category")).toHaveLength(0);
     expect(persistedEntry(A)).toEqual({ path: A, category: "归档" });
+  });
+});
+
+describe("sidebar sort", () => {
+  /** 混排后某个落点内的条目顺序（笔记与外部文件按 DOM 顺序） */
+  const itemsIn = (zone: HTMLElement) =>
+    Array.from(
+      zone.querySelectorAll<HTMLElement>('[data-note-item="true"], [data-external-file="true"]'),
+    );
+  const titleOfItem = (item: HTMLElement) => item.querySelector("span")?.textContent ?? "";
+  const orderIn = (zone: HTMLElement) => itemsIn(zone).map(titleOfItem);
+  const uncategorizedZone = () =>
+    container.querySelector<HTMLElement>('[data-drop-zone="uncategorized"]')!;
+
+  const sortButton = () =>
+    container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+  const sortMenu = () => menus().find((menu) => menu.getAttribute("aria-label") === "排序") ?? null;
+  const sortMenuItems = () =>
+    sortMenu()
+      ? Array.from(sortMenu()!.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'))
+      : [];
+
+  /** 给分类里放一个带磁盘时间的外部文件（categorized），累加进 historyDisk */
+  function seedCategorizedFile(
+    path: string,
+    times: { modifiedAt: number; createdAt: number | null },
+  ) {
+    filesOnDisk[path] = `${path} 的内容`;
+    fileTimesDisk[path] = times;
+    historyDisk = {
+      files: [
+        ...historyDisk.files.filter((entry) => entry.path !== path),
+        { path, category: "工作" },
+      ],
+      lastSelected: null,
+    };
+  }
+
+  const at = (day: number, hour = 10) =>
+    Date.parse(`2026-11-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00:00Z`);
+
+  async function openSortMenu() {
+    act(() => sortButton().click());
+    await flushFrames();
+  }
+
+  test("a file whose modified time sits between two notes interleaves with them by default", async () => {
+    // 「工作」两篇笔记：工作 1（11-03）、工作 2（11-02）；文件修改时间夹在中间
+    seedCategorizedFile("D:\\notes\\工作 1.5.md", { modifiedAt: at(2, 12), createdAt: at(2, 12) });
+    await restartApp();
+
+    act(() => categoryHeader("工作").click());
+    expect(orderIn(categoryZone("工作"))).toEqual(["工作 1", "工作 1.5", "工作 2"]);
+  });
+
+  test("switching the mode from the menu re-sorts the category", async () => {
+    // P（工作 3）：改得最晚、建得最早；Q（工作 0）：居中。
+    // updatedAt: [3, 1, 0, 2]；createdAt: [1, 0, 2, 3]；标题: [0, 1, 2, 3]，三种模式互不相同
+    seedCategorizedFile("D:\\notes\\工作 3.md", { modifiedAt: at(6), createdAt: at(1) });
+    seedCategorizedFile("D:\\notes\\工作 0.md", { modifiedAt: at(2, 12), createdAt: at(2, 12) });
+    await restartApp();
+    act(() => categoryHeader("工作").click());
+    const zone = categoryZone("工作");
+
+    expect(orderIn(zone)).toEqual(["工作 3", "工作 1", "工作 0", "工作 2"]);
+
+    await openSortMenu();
+    act(() => sortMenuItems()[1].click()); // 创建时间
+    await settle(200);
+    expect(orderIn(zone)).toEqual(["工作 1", "工作 0", "工作 2", "工作 3"]);
+
+    await openSortMenu();
+    act(() => sortMenuItems()[2].click()); // 标题
+    await settle(200);
+    expect(orderIn(zone)).toEqual(["工作 0", "工作 1", "工作 2", "工作 3"]);
+  });
+
+  test("the chosen mode is persisted through config_save and survives a restart", async () => {
+    seedCategorizedFile("D:\\notes\\工作 3.md", { modifiedAt: at(6), createdAt: at(1) });
+    await restartApp();
+    act(() => categoryHeader("工作").click());
+    const zone = categoryZone("工作");
+
+    tauri.invoke.mockClear();
+    await openSortMenu();
+    act(() => sortMenuItems()[2].click()); // 标题
+    await settle(350); // 防抖落盘
+
+    expect(configDisk.sidebarSort).toBe("title");
+    expect(orderIn(zone)).toEqual(["工作 1", "工作 2", "工作 3"]);
+
+    await restartApp();
+    act(() => categoryHeader("工作").click());
+    // 标题序 [1, 2, 3] 与默认 updatedAt 序 [3, 1, 2] 不同：重启后仍是标题序即持久化生效
+    expect(orderIn(categoryZone("工作"))).toEqual(["工作 1", "工作 2", "工作 3"]);
+  });
+
+  test("the uncategorized notes region and the external files region follow the mode too", async () => {
+    const extra: NoteMetadata = {
+      ...note("u0", "未分类 0", "", 1),
+    };
+    notes.push(extra);
+    try {
+      // 顶层外部文件区：u-late 改得最晚、u-early 最早；标题序正好相反
+      filesOnDisk["D:\\notes\\u-late.md"] = "late 的内容";
+      filesOnDisk["D:\\notes\\u-early.md"] = "early 的内容";
+      fileTimesDisk["D:\\notes\\u-late.md"] = { modifiedAt: at(9), createdAt: at(9) };
+      fileTimesDisk["D:\\notes\\u-early.md"] = { modifiedAt: at(2), createdAt: at(2) };
+      historyDisk = {
+        files: [{ path: "D:\\notes\\u-late.md" }, { path: "D:\\notes\\u-early.md" }],
+        lastSelected: null,
+      };
+      await restartApp();
+
+      // 默认「最近修改」：未分类笔记 [1(d5), 2(d4), 0(d1)]，外部文件 [late, early]
+      expect(orderIn(uncategorizedZone())).toEqual(["未分类 1", "未分类 2", "未分类 0"]);
+      expect(externalFileItems().map((el) => el.querySelector("p")?.textContent)).toEqual([
+        "D:\\notes\\u-late.md",
+        "D:\\notes\\u-early.md",
+      ]);
+
+      await openSortMenu();
+      act(() => sortMenuItems()[2].click()); // 标题
+      await settle(200);
+
+      // 标题序：未分类 [0, 1, 2]，外部文件 [early, late]
+      expect(orderIn(uncategorizedZone())).toEqual(["未分类 0", "未分类 1", "未分类 2"]);
+      expect(externalFileItems().map((el) => el.querySelector("p")?.textContent)).toEqual([
+        "D:\\notes\\u-early.md",
+        "D:\\notes\\u-late.md",
+      ]);
+    } finally {
+      notes.pop();
+    }
+  });
+
+  test("a missing categorized file sinks to the end of its category in time sorts", async () => {
+    // 文件不在磁盘上：启动批量探测把它标成「找不到」，时间排序下沉到区内末尾
+    historyDisk = {
+      files: [{ path: "D:\\notes\\zz-missing.md", category: "工作" }],
+      lastSelected: null,
+    };
+    await restartApp();
+    await until(
+      () =>
+        externalFileItem("D:\\notes\\zz-missing.md").getAttribute("data-external-file-missing") ===
+        "true",
+    );
+
+    act(() => categoryHeader("工作").click());
+    const zone = categoryZone("工作");
+    const items = itemsIn(zone);
+    expect(items).toHaveLength(3);
+    // 缺失条目的 span 里还带着「找不到」徽标
+    expect(titleOfItem(items[items.length - 1])).toContain("zz-missing");
+    expect(items[items.length - 1].getAttribute("data-external-file-missing")).toBe("true");
+    // 仍在该分类的落点内（而不是跑回顶层「外部文件」区）
+    expect(items[items.length - 1].closest('[data-drop-category="工作"]')).toBe(zone);
+  });
+
+  test("the sort button exposes a keyboard-operable radio menu and keeps focus after Esc", async () => {
+    expect(sortButton().getAttribute("aria-haspopup")).toBe("menu");
+    expect(sortButton().getAttribute("aria-expanded")).toBe("false");
+
+    await openSortMenu();
+    expect(sortButton().getAttribute("aria-expanded")).toBe("true");
+    const menu = sortMenu();
+    expect(menu).not.toBeNull();
+    const items = sortMenuItems();
+    expect(items.map((item) => item.getAttribute("role"))).toEqual([
+      "menuitemradio",
+      "menuitemradio",
+      "menuitemradio",
+    ]);
+    expect(items.map((item) => labelOf(item))).toEqual(["最近修改", "创建时间", "标题"]);
+    expect(items.map((item) => item.getAttribute("aria-checked"))).toEqual([
+      "true",
+      "false",
+      "false",
+    ]);
+    // 菜单打开后焦点在首项，↑/↓ 可移动
+    expect(document.activeElement).toBe(items[0]);
+    key(document.activeElement!, "ArrowDown");
+    expect(document.activeElement).toBe(items[1]);
+
+    // 选中聚焦项「创建时间」（jsdom 不做按钮的 Enter 激活，浏览器里 Enter 即 click）：配置写入，菜单关闭
+    act(() => (document.activeElement as HTMLElement).click());
+    await settle(350);
+    expect(configDisk.sidebarSort).toBe("createdAt");
+    await settle(200);
+    expect(sortMenu()).toBeNull();
+    expect(sortButton().getAttribute("aria-expanded")).toBe("false");
+
+    // 再开菜单：勾选态落在「创建时间」上；Esc 关闭后焦点回到排序按钮
+    await openSortMenu();
+    const reopened = sortMenuItems();
+    expect(reopened.map((item) => item.getAttribute("aria-checked"))).toEqual([
+      "false",
+      "true",
+      "false",
+    ]);
+    key(document.activeElement!, "Escape");
+    expect(document.activeElement).toBe(sortButton());
+    await settle(200);
+    expect(sortMenu()).toBeNull();
+    expect(sortButton().getAttribute("aria-expanded")).toBe("false");
   });
 });
