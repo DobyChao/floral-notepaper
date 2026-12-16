@@ -59,4 +59,15 @@ describe("note utilities", () => {
     const workGroup = groups.find((g) => g.category === "工作");
     expect(workGroup?.notes).toEqual([]);
   });
+
+  it("counts extra entries (external files) toward a category not being empty", () => {
+    // 用 ASCII 分类名，避开 localeCompare 对中文排序的平台差异
+    // 不传 extraCounts：两个分类都没有笔记，都是空分类，按名称排
+    const withoutExtra = groupNotesByCategory([notes[0]], ["zeta", "alpha"]);
+    expect(withoutExtra.map((g) => g.category)).toEqual(["alpha", "zeta", ""]);
+
+    // 笔记为 0 但外部文件不为 0 的分类不算空：空分类（zeta）排到它前面
+    const withExtra = groupNotesByCategory([notes[0]], ["zeta", "alpha"], new Map([["alpha", 2]]));
+    expect(withExtra.map((g) => g.category)).toEqual(["zeta", "alpha", ""]);
+  });
 });

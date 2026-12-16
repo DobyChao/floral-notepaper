@@ -14,10 +14,12 @@ const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 
 // 「磁盘上的外部文件历史」「磁盘上的外部文件」「系统指定的启动文件」：
 // 模拟重启时保留前两份即可，startupFile 按产品语义只被取走一次
-let historyDisk: { files: { path: string }[]; lastSelected: string | null };
+let historyDisk: { files: { path: string; category?: string }[]; lastSelected: string | null };
 let filesOnDisk: Record<string, string>;
 let startupFile: string | null;
 let failHistoryGet: boolean;
+// categories_list 的返回值：改名 / 删除分类的用例要先改这里再触发操作，模拟后端的真实副作用
+let categoryList: string[];
 const eventHandlers = new Map<string, (event: { payload: unknown }) => void>();
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -165,11 +167,139 @@ const focusedLabel = () =>
     ? labelOf(document.activeElement as HTMLElement)
     : null;
 
+/* 外部文件记录 / 归类用例的公共辅助：重启、打开入口、落盘断言。两组用例共用 */
+
+const editorValue = () => container.querySelector<HTMLTextAreaElement>("textarea")!.value;
+const externalFileItems = () =>
+  Array.from(container.querySelectorAll<HTMLElement>('[data-external-file="true"]'));
+const externalFileItem = (path: string) => {
+  const item = externalFileItems().find((el) => el.querySelector("p")?.textContent === path);
+  if (!item) throw new Error(`external file item not rendered: ${path}`);
+  return item;
+};
+const persistedPaths = () => historyDisk.files.map((entry) => entry.path);
+const historySaves = () =>
+  tauri.invoke.mock.calls.filter(([command]) => command === "external_file_history_save");
+const invokeCalls = (command: string) =>
+  tauri.invoke.mock.calls.filter(([name]) => name === command);
+
+async function until(condition: () => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition() && Date.now() < deadline) await settle(10);
+  if (!condition()) throw new Error("condition not met in time");
+}
+
+/** 直接触发第二实例的 open-external-file 事件（四个打开入口的公共汇点） */
+async function emitExternalFile(path: string) {
+  const handler = eventHandlers.get("open-external-file");
+  if (!handler) throw new Error("no open-external-file listener");
+  await act(async () => {
+    handler({ payload: path });
+  });
+  await settle();
+}
+
+/** 模拟重启：卸载组件后用同一份磁盘状态（historyDisk / filesOnDisk）重新渲染 */
+async function restartApp() {
+  await act(async () => root.unmount());
+  container.remove();
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => {
+    root.render(
+      <ContextMenuProvider>
+        <MainWindow />
+      </ContextMenuProvider>,
+    );
+  });
+  await settle();
+  await flushFrames();
+}
+
+async function openBothFiles() {
+  filesOnDisk[A] = "AAA 的内容";
+  filesOnDisk[B] = "BBB 的内容";
+  await emitExternalFile(A);
+  await emitExternalFile(B);
+}
+
+/* 指针事件拖拽：jsdom 没有 PointerEvent，按事件名派发 MouseEvent，React 按事件名监听 */
+
+function firePointer(
+  target: EventTarget,
+  name: "pointerdown" | "pointermove" | "pointerup",
+  x: number,
+  y: number,
+) {
+  act(() => {
+    target.dispatchEvent(
+      new MouseEvent(name, {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        clientX: x,
+        clientY: y,
+      }),
+    );
+  });
+}
+
+/** 给 document 挂一个按坐标返回固定元素的 elementFromPoint（jsdom 没有），返回恢复函数 */
+function stubElementFromPoint(locate: (x: number, y: number) => Element | null) {
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    writable: true,
+    value: locate,
+  });
+  return () => {
+    delete (document as { elementFromPoint?: unknown }).elementFromPoint;
+  };
+}
+
+/** 拖动条目到落点坐标：按下 → 越过阈值 → 移到落点 → 松手 */
+async function dragTo(item: HTMLElement, x: number, y: number) {
+  firePointer(item, "pointerdown", 10, 10);
+  firePointer(item, "pointermove", 30, 30);
+  firePointer(item, "pointermove", x, y);
+  firePointer(item, "pointerup", x, y);
+  await settle();
+}
+
+/** 打开条目的右键菜单（外部文件 / 笔记共用同一份菜单状态） */
+async function openContextMenu(item: HTMLElement) {
+  act(() =>
+    item.dispatchEvent(
+      new MouseEvent("contextmenu", {
+        bubbles: true,
+        cancelable: true,
+        clientX: 20,
+        clientY: 20,
+      }),
+    ),
+  );
+  await flushFrames();
+}
+
+/** 受控输入框赋值：走原型 setter 绕过 React 的值追踪，再派发 input 事件 */
+function typeInput(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  setter.call(input, value);
+  act(() => input.dispatchEvent(new Event("input", { bubbles: true })));
+}
+
+/** 某个分类的落点：分组外层的 div（一个属性同时覆盖分类头和分类体） */
+const categoryZone = (name: string) => categoryHeader(name).parentElement as HTMLElement;
+
+const A = "D:\\notes\\a.md";
+const B = "D:\\notes\\b.txt";
+
 beforeEach(async () => {
   historyDisk = { files: [], lastSelected: null };
   filesOnDisk = {};
   startupFile = null;
   failHistoryGet = false;
+  categoryList = [...categories];
   eventHandlers.clear();
   tauri.invoke.mockClear();
   tauri.listen.mockImplementation(
@@ -189,7 +319,7 @@ beforeEach(async () => {
       case "notes_list":
         return notes;
       case "categories_list":
-        return categories;
+        return categoryList;
       case "notes_get": {
         const metadata = notes.find((entry) => entry.id === args?.id);
         if (!metadata) throw new Error(`unexpected notes_get for ${String(args?.id)}`);
@@ -754,63 +884,6 @@ describe("toolbar insert local image", () => {
 });
 
 describe("external file open history across restarts", () => {
-  const A = "D:\\notes\\a.md";
-  const B = "D:\\notes\\b.txt";
-  const editorValue = () => container.querySelector<HTMLTextAreaElement>("textarea")!.value;
-  const externalFileItems = () =>
-    Array.from(container.querySelectorAll<HTMLElement>('[data-external-file="true"]'));
-  const externalFileItem = (path: string) => {
-    const item = externalFileItems().find((el) => el.querySelector("p")?.textContent === path);
-    if (!item) throw new Error(`external file item not rendered: ${path}`);
-    return item;
-  };
-  const persistedPaths = () => historyDisk.files.map((entry) => entry.path);
-  const historySaves = () =>
-    tauri.invoke.mock.calls.filter(([command]) => command === "external_file_history_save");
-  const invokeCalls = (command: string) =>
-    tauri.invoke.mock.calls.filter(([name]) => name === command);
-
-  async function until(condition: () => boolean, timeoutMs = 2000) {
-    const deadline = Date.now() + timeoutMs;
-    while (!condition() && Date.now() < deadline) await settle(10);
-    if (!condition()) throw new Error("condition not met in time");
-  }
-
-  /** 直接触发第二实例的 open-external-file 事件（四个打开入口的公共汇点） */
-  async function emitExternalFile(path: string) {
-    const handler = eventHandlers.get("open-external-file");
-    if (!handler) throw new Error("no open-external-file listener");
-    await act(async () => {
-      handler({ payload: path });
-    });
-    await settle();
-  }
-
-  /** 模拟重启：卸载组件后用同一份磁盘状态（historyDisk / filesOnDisk）重新渲染 */
-  async function restartApp() {
-    await act(async () => root.unmount());
-    container.remove();
-    container = document.createElement("div");
-    document.body.append(container);
-    root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <ContextMenuProvider>
-          <MainWindow />
-        </ContextMenuProvider>,
-      );
-    });
-    await settle();
-    await flushFrames();
-  }
-
-  async function openBothFiles() {
-    filesOnDisk[A] = "AAA 的内容";
-    filesOnDisk[B] = "BBB 的内容";
-    await emitExternalFile(A);
-    await emitExternalFile(B);
-  }
-
   test("restores the opened files and the last viewed one after a restart", async () => {
     await openBothFiles();
 
@@ -923,5 +996,259 @@ describe("external file open history across restarts", () => {
     await settle(50);
     expect(historySaves()).toHaveLength(0);
     expect(historyDisk).toEqual({ files: [], lastSelected: null });
+  });
+});
+
+describe("external file categories", () => {
+  /** 把 A 拖到某个落点上；落点由 elementFromPoint 的桩决定 */
+  async function dragAToZone(locate: () => Element | null) {
+    const restore = stubElementFromPoint(locate);
+    try {
+      await dragTo(externalFileItem(A), 40, 40);
+    } finally {
+      restore();
+    }
+  }
+
+  const zoneOf = (item: HTMLElement) => item.closest<HTMLElement>("[data-drop-zone]");
+  const persistedEntry = (path: string) => historyDisk.files.find((entry) => entry.path === path);
+
+  test("dropping A on a category files it there without touching the disk file", async () => {
+    await openBothFiles();
+    tauri.invoke.mockClear();
+    await dragAToZone(() => categoryZone("工作"));
+
+    // A 从「外部文件」区消失，出现在「工作」的分组里
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-category")).toBe("工作");
+    expect(externalFileItem(A).closest('[data-drop-zone="external-root"]')).toBeNull();
+    // 只记对应关系并落盘；磁盘文件与笔记都不动
+    expect(persistedEntry(A)).toEqual({ path: A, category: "工作" });
+    expect(invokeCalls("notes_move_category")).toHaveLength(0);
+    expect(invokeCalls("save_external_file")).toHaveLength(0);
+    expect(historySaves()).toHaveLength(1);
+  });
+
+  test("a categorized file survives a restart and opens from its original path", async () => {
+    await openBothFiles();
+    await dragAToZone(() => categoryZone("工作"));
+    await restartApp();
+
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-category")).toBe("工作");
+    expect(zoneOf(externalFileItem(B))?.getAttribute("data-drop-zone")).toBe("external-root");
+
+    tauri.invoke.mockClear();
+    act(() => externalFileItem(A).click());
+    await settle(50);
+    // 读取用的还是原路径，编辑区是它的内容
+    expect(tauri.invoke).toHaveBeenCalledWith("read_external_file", { path: A });
+    expect(editorValue()).toBe("AAA 的内容");
+  });
+
+  test("dragging back to the external files header uncategorizes it", async () => {
+    await openBothFiles();
+    await dragAToZone(() => categoryZone("工作"));
+    await dragAToZone(() => zoneOf(externalFileItem(B)));
+
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-zone")).toBe("external-root");
+    // 取消归类后落盘条目不再带 category 键
+    expect(persistedEntry(A)).toEqual({ path: A });
+
+    await restartApp();
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-zone")).toBe("external-root");
+  });
+
+  test("the context menu moves an external file to a category and back", async () => {
+    await openBothFiles();
+    await openContextMenu(externalFileItem(A));
+
+    expect(menus()).toHaveLength(1);
+    expect(menuItemsOf(menus()[0]).map(labelOf)).toEqual(["移动到分类…", "从列表移除"]);
+
+    act(() => menuItemsOf(menus()[0])[0].click()); // 移动到分类…
+    await flushFrames();
+    expect(menuItemsOf(menus()[0]).map(labelOf)).toEqual(["返回", "未分类", "工作", "归档"]);
+
+    act(() => menuItemsOf(menus()[0])[3].click()); // 归档
+    await settle(200);
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-category")).toBe("归档");
+    expect(persistedEntry(A)).toEqual({ path: A, category: "归档" });
+
+    await openContextMenu(externalFileItem(A));
+    act(() => menuItemsOf(menus()[0])[0].click());
+    await flushFrames();
+    act(() => menuItemsOf(menus()[0])[1].click()); // 未分类 → 回到顶部「外部文件」区
+    await settle(200);
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-zone")).toBe("external-root");
+    expect(persistedEntry(A)).toEqual({ path: A });
+  });
+
+  test("removing from the list via the menu drops the record and keeps the file", async () => {
+    await openBothFiles();
+    await openContextMenu(externalFileItem(A));
+
+    act(() => menuItemsOf(menus()[0])[1].click()); // 从列表移除
+    await settle(200);
+
+    expect(externalFileItems().map((el) => el.querySelector("p")?.textContent)).toEqual([B]);
+    expect(persistedPaths()).toEqual([B]);
+    expect(filesOnDisk[A]).toBe("AAA 的内容");
+    expect(invokeCalls("save_external_file")).toHaveLength(0);
+  });
+
+  test("renaming a category carries categorized external files along", async () => {
+    await openBothFiles();
+    await dragAToZone(() => categoryZone("工作"));
+
+    const workZone = categoryZone("工作");
+    await openContextMenu(categoryHeader("工作"));
+    act(() => menuItemsOf(menus()[0])[0].click()); // 重命名
+    await flushFrames();
+    // 进入改名后分类头里的名字 span 换成了 input，先用事先拿到的分组元素定位
+    const input = workZone.querySelector<HTMLInputElement>("input")!;
+    typeInput(input, "项目");
+    // 模拟后端改名后的分类列表，refreshNotes 会把它读回来
+    categoryList = ["项目", "归档"];
+    key(input, "Enter");
+    await settle(200);
+
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-category")).toBe("项目");
+    expect(persistedEntry(A)).toEqual({ path: A, category: "项目" });
+  });
+
+  test("deleting a category sends categorized external files back to the top", async () => {
+    await openBothFiles();
+    await dragAToZone(() => categoryZone("工作"));
+
+    await openContextMenu(categoryHeader("工作"));
+    act(() => menuItemsOf(menus()[0])[1].click()); // 删除分类
+    await flushFrames();
+    categoryList = ["归档"];
+    act(() => menuItemsOf(menus()[0])[0].click()); // 确认删除
+    await settle(200);
+
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-zone")).toBe("external-root");
+    expect(persistedEntry(A)).toEqual({ path: A });
+  });
+
+  test("a category that no longer exists displays its files as uncategorized", async () => {
+    filesOnDisk[A] = "AAA 的内容";
+    historyDisk = { files: [{ path: A, category: "没了" }], lastSelected: A };
+    await restartApp();
+
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-zone")).toBe("external-root");
+    // 指向不存在分类的归类不会被改写，分类重建后会自动回来
+    expect(historyDisk.files).toEqual([{ path: A, category: "没了" }]);
+  });
+
+  test("a missing categorized file stays under its category and flagged", async () => {
+    filesOnDisk[B] = "BBB 的内容";
+    historyDisk = { files: [{ path: A, category: "工作" }, { path: B }], lastSelected: null };
+    await restartApp();
+
+    await until(() => externalFileItem(A).getAttribute("data-external-file-missing") === "true");
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-category")).toBe("工作");
+    expect(externalFileItem(B).getAttribute("data-external-file-missing")).toBeNull();
+  });
+
+  test("a category holding only external files counts them and is not empty", async () => {
+    await openBothFiles();
+    // 用「新建分类」建一个没有笔记的 ASCII 分类，避开 localeCompare 的中文排序差异
+    act(() => container.querySelector<HTMLButtonElement>('button[title="新建分类"]')!.click());
+    const input = container.querySelector<HTMLInputElement>('input[placeholder="输入分类名…"]')!;
+    typeInput(input, "zbox");
+    key(input, "Enter");
+    await settle();
+
+    await dragAToZone(() => categoryZone("zbox"));
+
+    const header = categoryHeader("zbox");
+    expect(header.textContent).toContain("1");
+    const body = categoryZone("zbox").querySelector(".category-body")!;
+    expect(body.textContent).not.toContain("空文件夹");
+    expect(externalFileItem(A).closest(".category-body")).toBe(body);
+  });
+
+  test("a categorized history untouched since startup writes nothing", async () => {
+    filesOnDisk[A] = "AAA 的内容";
+    filesOnDisk[B] = "BBB 的内容";
+    historyDisk = {
+      files: [{ path: A, category: "工作" }, { path: B }],
+      lastSelected: null,
+    };
+    tauri.invoke.mockClear();
+    await restartApp();
+    await settle(50);
+
+    // 两处构造的键顺序一致：启动后什么都没做就不会写盘
+    expect(historySaves()).toHaveLength(0);
+  });
+
+  test("moving a file while the history read failed still persists nothing", async () => {
+    failHistoryGet = true;
+    filesOnDisk[A] = "AAA 的内容";
+    await restartApp();
+    await emitExternalFile(A);
+
+    tauri.invoke.mockClear();
+    await openContextMenu(externalFileItem(A));
+    act(() => menuItemsOf(menus()[0])[0].click());
+    await flushFrames();
+    act(() => menuItemsOf(menus()[0])[2].click()); // 工作
+    await settle(200);
+
+    expect(zoneOf(externalFileItem(A))?.getAttribute("data-drop-category")).toBe("工作");
+    expect(historySaves()).toHaveLength(0);
+    expect(historyDisk).toEqual({ files: [], lastSelected: null });
+  });
+
+  test("the synthesized click after a drag does not open the dragged file", async () => {
+    await openBothFiles();
+    tauri.invoke.mockClear();
+    await dragAToZone(() => categoryZone("工作"));
+    const readsAfterDrag = invokeCalls("read_external_file").length;
+
+    // 浏览器在拖完松手后会补发一个 click；捕获阶段要把它拦掉
+    act(() => externalFileItem(A).dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    await settle(50);
+
+    expect(invokeCalls("read_external_file")).toHaveLength(readsAfterDrag);
+    expect(editorValue()).toBe("BBB 的内容");
+  });
+
+  test("note drags keep moving notes and external files never reach note commands", async () => {
+    await openBothFiles();
+    tauri.invoke.mockClear();
+
+    // 笔记拖到分类上：仍然走 notes_move_category
+    const restore = stubElementFromPoint(() => categoryZone("工作"));
+    try {
+      await dragTo(noteItem("未分类 1"), 40, 40);
+    } finally {
+      restore();
+    }
+    expect(tauri.invoke).toHaveBeenCalledWith("notes_move_category", {
+      id: "u1",
+      category: "工作",
+    });
+    expect(invokeCalls("notes_move_category")).toHaveLength(1);
+    expect(invokeCalls("external_file_history_save")).toHaveLength(0);
+
+    // 笔记拖到「外部文件」区：没有任何调用
+    tauri.invoke.mockClear();
+    const restoreRoot = stubElementFromPoint(() => zoneOf(externalFileItem(B)));
+    try {
+      await dragTo(noteItem("未分类 1"), 40, 40);
+    } finally {
+      restoreRoot();
+    }
+    expect(invokeCalls("notes_move_category")).toHaveLength(0);
+    expect(historySaves()).toHaveLength(0);
+    // 外部文件的记录原样保留
+    expect(historyDisk.files).toEqual([{ path: A }, { path: B }]);
+
+    // 外部文件从头到尾不调用 notes_move_category
+    await dragAToZone(() => categoryZone("归档"));
+    expect(invokeCalls("notes_move_category")).toHaveLength(0);
+    expect(persistedEntry(A)).toEqual({ path: A, category: "归档" });
   });
 });

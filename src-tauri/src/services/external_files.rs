@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct ExternalFileHistoryEntry {
     pub path: String,
+    /// 归入的分类；未归类为 None，序列化时省略该键。只记对应关系，不移动磁盘文件
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,9 +81,11 @@ mod tests {
             files: vec![
                 ExternalFileHistoryEntry {
                     path: "D:\\Notes\\a.md".into(),
+                    category: Some("工作".into()),
                 },
                 ExternalFileHistoryEntry {
                     path: "/home/u/b.txt".into(),
+                    category: None,
                 },
             ],
             last_selected: Some("/home/u/b.txt".into()),
@@ -106,6 +111,8 @@ mod tests {
         let history = load(&path).expect("load partial history");
         assert_eq!(history.files.len(), 1);
         assert_eq!(history.files[0].path, "a.md");
+        // 第 1 条的旧格式没有 category：读出为未归类
+        assert_eq!(history.files[0].category, None);
         assert_eq!(history.last_selected, None);
 
         fs::write(&path, "{}").expect("write empty object");
@@ -129,10 +136,39 @@ mod tests {
         let history = ExternalFileHistory {
             files: vec![ExternalFileHistoryEntry {
                 path: "D:\\Notes\\a.md".into(),
+                category: None,
             }],
             last_selected: Some("D:\\Notes\\a.md".into()),
         };
         save(&path, &history).expect("save over corrupt history");
         assert_eq!(load(&path).expect("reload history"), history);
+    }
+
+    #[test]
+    fn category_survives_roundtrip_and_none_omits_the_key() {
+        let root = test_root("external-history-category");
+        let path = root.join("external-files.json");
+        let history = ExternalFileHistory {
+            files: vec![
+                ExternalFileHistoryEntry {
+                    path: "D:\\Notes\\a.md".into(),
+                    category: Some("工作".into()),
+                },
+                ExternalFileHistoryEntry {
+                    path: "D:\\Notes\\b.txt".into(),
+                    category: None,
+                },
+            ],
+            last_selected: None,
+        };
+
+        save(&path, &history).expect("save history");
+        let raw = fs::read_to_string(&path).expect("read raw history");
+        // 已归类的条目落盘带 category，未归类的条目不写这个键
+        assert!(raw.contains("\"category\": \"工作\""));
+        assert_eq!(raw.matches("category").count(), 1);
+
+        let loaded = load(&path).expect("reload history");
+        assert_eq!(loaded, history);
     }
 }
