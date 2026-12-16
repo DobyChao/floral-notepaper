@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   externalFileTitle,
   externalFilesToHistory,
+  groupExternalFilesByCategory,
   historyToExternalFiles,
   normalizeExternalFileHistory,
 } from "./externalFileHistory";
@@ -65,11 +66,43 @@ describe("normalizeExternalFileHistory", () => {
       lastSelected: null,
     });
   });
+
+  test("keeps a usable category and treats missing / empty / non-string as uncategorized", () => {
+    expect(
+      normalizeExternalFileHistory({
+        files: [
+          { path: "a.md", category: "工作" },
+          { path: "b.txt", category: "" },
+          { path: "c.md", category: 42 },
+          { path: "d.txt" },
+        ],
+        lastSelected: null,
+      }),
+    ).toEqual({
+      files: [
+        { path: "a.md", category: "工作" },
+        { path: "b.txt" },
+        { path: "c.md" },
+        { path: "d.txt" },
+      ],
+      lastSelected: null,
+    });
+    // 键顺序固定为先 path 后 category，和 externalFilesToHistory 的输出一致
+    expect(
+      JSON.stringify(
+        normalizeExternalFileHistory({ files: [{ path: "a.md", category: "工作" }] }).files[0],
+      ),
+    ).toBe(JSON.stringify({ path: "a.md", category: "工作" }));
+  });
 });
 
 describe("history <-> externalFiles conversion", () => {
   const diskHistory = {
     files: [{ path: "D:\\Notes\\a.md" }, { path: "/home/u/b.txt" }],
+    lastSelected: "/home/u/b.txt",
+  };
+  const categorizedDiskHistory = {
+    files: [{ path: "D:\\Notes\\a.md", category: "工作" }, { path: "/home/u/b.txt" }],
     lastSelected: "/home/u/b.txt",
   };
 
@@ -83,13 +116,42 @@ describe("history <-> externalFiles conversion", () => {
     expect(JSON.stringify(back)).toBe(JSON.stringify(normalized));
   });
 
+  test("round-trips a categorized entry down to the exact serialized disk form", () => {
+    const normalized = normalizeExternalFileHistory(categorizedDiskHistory);
+    const files = historyToExternalFiles(normalized);
+    expect(files[0]).toEqual({
+      id: "D:\\Notes\\a.md",
+      title: "a",
+      filePath: "D:\\Notes\\a.md",
+      category: "工作",
+    });
+    expect(files[1].category).toBe("");
+    const back = externalFilesToHistory(files, "/home/u/b.txt");
+    expect(back).toEqual(normalized);
+    expect(JSON.stringify(back)).toBe(JSON.stringify(normalized));
+    expect(JSON.parse(JSON.stringify(back.files[0]))).toStrictEqual({
+      path: "D:\\Notes\\a.md",
+      category: "工作",
+    });
+    expect(JSON.parse(JSON.stringify(back.files[1]))).toStrictEqual({ path: "/home/u/b.txt" });
+  });
+
   test("computes titles and never carries the runtime missing flag into history", () => {
     const files: ExternalFile[] = [
-      { id: "D:\\Notes\\a.md", title: "a", filePath: "D:\\Notes\\a.md", missing: true },
-      { id: "/home/u/b.txt", title: "b", filePath: "/home/u/b.txt" },
+      {
+        id: "D:\\Notes\\a.md",
+        title: "a",
+        filePath: "D:\\Notes\\a.md",
+        category: "",
+        missing: true,
+      },
+      { id: "/home/u/b.txt", title: "b", filePath: "/home/u/b.txt", category: "归档" },
     ];
     const history = externalFilesToHistory(files, "D:\\Notes\\a.md");
-    expect(history.files).toEqual([{ path: "D:\\Notes\\a.md" }, { path: "/home/u/b.txt" }]);
+    expect(history.files).toEqual([
+      { path: "D:\\Notes\\a.md" },
+      { path: "/home/u/b.txt", category: "归档" },
+    ]);
     expect(history.lastSelected).toBe("D:\\Notes\\a.md");
     expect(JSON.parse(JSON.stringify(history.files[0]))).toStrictEqual({ path: "D:\\Notes\\a.md" });
   });
@@ -100,5 +162,34 @@ describe("history <-> externalFiles conversion", () => {
     expect(externalFilesToHistory(files, null).lastSelected).toBeNull();
     // 已被移除的条目
     expect(externalFilesToHistory(files, "D:\\Notes\\gone.md").lastSelected).toBeNull();
+  });
+});
+
+describe("groupExternalFilesByCategory", () => {
+  const file = (path: string, category: string): ExternalFile => ({
+    id: path,
+    title: path,
+    filePath: path,
+    category,
+  });
+
+  test('groups by category, keeps the original order, uncategorized under ""', () => {
+    const files = [
+      file("a.md", ""),
+      file("b.txt", "工作"),
+      file("c.md", "工作"),
+      file("d.txt", ""),
+    ];
+    const groups = groupExternalFilesByCategory(files, ["工作", "归档"]);
+    expect(groups.get("")).toEqual([files[0], files[3]]);
+    expect(groups.get("工作")).toEqual([files[1], files[2]]);
+    expect(groups.get("归档")).toEqual([]);
+  });
+
+  test("a category that no longer exists falls back to the uncategorized group", () => {
+    const files = [file("a.md", "没了")];
+    const groups = groupExternalFilesByCategory(files, ["工作"]);
+    expect(groups.get("")).toEqual(files);
+    expect(groups.get("工作")).toEqual([]);
   });
 });

@@ -18,11 +18,19 @@ export function normalizeExternalFileHistory(raw: unknown): ExternalFileHistory 
   const files: ExternalFileHistoryEntry[] = [];
   const seen = new Set<string>();
   for (const entry of rawFiles) {
-    const path =
-      entry && typeof entry === "object" ? (entry as { path?: unknown }).path : undefined;
+    const record =
+      entry && typeof entry === "object"
+        ? (entry as { path?: unknown; category?: unknown })
+        : undefined;
+    const path = record?.path;
     if (typeof path !== "string" || path.length === 0 || seen.has(path)) continue;
     seen.add(path);
-    files.push({ path });
+    // 缺失、空串、非字符串的 category 都按未归类处理，不写这个键；键顺序固定为先 path 后 category
+    const category =
+      typeof record?.category === "string" && record.category.length > 0
+        ? record.category
+        : undefined;
+    files.push(category ? { path, category } : { path });
   }
 
   const rawLastSelected = (raw as { lastSelected?: unknown }).lastSelected;
@@ -37,6 +45,7 @@ export function historyToExternalFiles(history: ExternalFileHistory): ExternalFi
     id: entry.path,
     title: externalFileTitle(entry.path),
     filePath: entry.path,
+    category: entry.category ?? "",
   }));
 }
 
@@ -46,9 +55,26 @@ export function externalFilesToHistory(
 ): ExternalFileHistory {
   const selected = files.find((file) => file.id === selectedId) ?? null;
   return {
-    files: files.map((file) => ({ path: file.filePath })),
+    files: files.map((file) =>
+      file.category ? { path: file.filePath, category: file.category } : { path: file.filePath },
+    ),
     lastSelected: selected ? selected.filePath : null,
   };
+}
+
+/** 按归类分组外部文件：键是分类名（"" 为未归类），归类指向的分类已不存在时也按未归类显示 */
+export function groupExternalFilesByCategory(
+  files: ExternalFile[],
+  categories: readonly string[],
+): Map<string, ExternalFile[]> {
+  const groups = new Map<string, ExternalFile[]>();
+  groups.set("", []);
+  for (const category of categories) groups.set(category, []);
+  for (const file of files) {
+    const key = file.category && groups.has(file.category) ? file.category : "";
+    groups.get(key)?.push(file);
+  }
+  return groups;
 }
 
 /** 用 getFileModifiedTime 探测文件在不在，和 openLinkedTextFile 现有的探测方式一致 */

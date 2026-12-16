@@ -92,6 +92,7 @@ import {
 import {
   externalFileTitle,
   externalFilesToHistory,
+  groupExternalFilesByCategory,
   historyToExternalFiles,
   isExternalFilePresent,
   normalizeExternalFileHistory,
@@ -126,9 +127,13 @@ import {
 import type { CategoryGroup } from "../features/notes/noteUtils";
 import { getNoteMenuAnchor, handleNoteItemKey } from "../features/notes/noteListKeyboard";
 import {
+  getExternalFileContextMenuItems,
   getNoteContextMenuItems,
+  type ExternalFileContextMenuAction,
   type NoteContextMenuAction,
 } from "../features/notes/noteContextMenu";
+import { dropZoneCategory, type ListDropZone, type ListItemRef } from "../features/notes/listDrag";
+import { useListDrag } from "../features/notes/useListDrag";
 import { openNotepadWindow, takeStartupFile, toggleTileWindow } from "../features/windows/api";
 import {
   closeCurrentWindow,
@@ -158,7 +163,8 @@ const SettingsPanel = lazy(() =>
 interface NoteMenuState {
   x: number;
   y: number;
-  noteId: string;
+  // 右键菜单的目标：笔记或外部文件（菜单结构和「移动到分类」子面板两者共用）
+  target: ListItemRef;
 }
 
 interface CategoryMenuState {
@@ -488,7 +494,6 @@ export function MainWindow({
   const [noteMenuMode, setNoteMenuMode] = useState<"main" | "move">("main");
   const [renamingCategory, setRenamingCategory] = useState<string | null>(null);
   const [renameCategoryValue, setRenameCategoryValue] = useState("");
-  const [dragOverCategory, setDragOverCategory] = useState<string | null>(null);
   const [settingsOverlay, setSettingsOverlay] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth < 1080 : true,
   );
@@ -586,11 +591,23 @@ export function MainWindow({
   const isExternalRef = useRef(isExternal);
   isExternalRef.current = isExternal;
 
-  const noteMenuTarget = useMemo(
-    () => notes.find((note) => note.id === noteMenu?.noteId) ?? null,
-    [noteMenu?.noteId, notes],
+  const noteMenuTarget = noteMenu?.target ?? null;
+  const noteMenuNote = useMemo(
+    () =>
+      noteMenuTarget?.kind === "note"
+        ? (notes.find((note) => note.id === noteMenuTarget.id) ?? null)
+        : null,
+    [noteMenuTarget, notes],
+  );
+  const noteMenuExternalFile = useMemo(
+    () =>
+      noteMenuTarget?.kind === "external"
+        ? (externalFiles.find((file) => file.id === noteMenuTarget.id) ?? null)
+        : null,
+    [noteMenuTarget, externalFiles],
   );
   const noteContextMenuItems = useMemo(() => getNoteContextMenuItems(t), [t]);
+  const externalFileContextMenuItems = useMemo(() => getExternalFileContextMenuItems(t), [t]);
   const saveStateLabel = useMemo<Record<SaveState, string>>(
     () => ({
       idle: t("main.statusBar.saveState.idle", { defaultValue: "未选择" }),
@@ -748,10 +765,20 @@ export function MainWindow({
 
   const filteredNotes = useMemo(() => filterNotes(notes, searchQuery), [notes, searchQuery]);
 
-  const categoryGroups = useMemo(
-    () => groupNotesByCategory(filteredNotes, categories),
-    [filteredNotes, categories],
+  // 外部文件按归类分组："" 是未归类（顶层「外部文件」区），归类指向不存在的分类时也按未归类显示
+  const externalByCategory = useMemo(
+    () => groupExternalFilesByCategory(externalFiles, categories),
+    [externalFiles, categories],
   );
+  const uncategorizedExternalFiles = externalByCategory.get("") ?? [];
+
+  const categoryGroups = useMemo(() => {
+    const extraCounts = new Map<string, number>();
+    for (const [category, files] of externalByCategory) {
+      if (category) extraCounts.set(category, files.length);
+    }
+    return groupNotesByCategory(filteredNotes, categories, extraCounts);
+  }, [filteredNotes, categories, externalByCategory]);
 
   // 打字时输入框优先响应：预览渲染与字数/字节统计使用延迟值，
   // 连续输入期间 React 会自动合并这些重计算，停顿时再追上
@@ -846,6 +873,7 @@ export function MainWindow({
               id: filePath,
               title: displayTitle,
               filePath,
+              category: "",
             },
           ];
         });
@@ -1887,26 +1915,31 @@ export function MainWindow({
     }
   };
 
-  // 键盘唤出（Shift+F10 / ContextMenu 键）右键菜单时记下唤出它的笔记项，
+  // 键盘唤出（Shift+F10 / ContextMenu 键）右键菜单时记下唤出它的条目，
   // Esc 关闭菜单后把焦点还回去，键盘操作不至于掉回页面顶部
   const noteMenuOpenerRef = useRef<HTMLElement | null>(null);
 
-  const openNoteMenuAt = (x: number, y: number, noteId: string, opener: HTMLElement | null) => {
+  const openNoteMenuAt = (
+    x: number,
+    y: number,
+    target: ListItemRef,
+    opener: HTMLElement | null,
+  ) => {
     noteMenuOpenerRef.current = opener;
     setNoteMenuClosing(false);
-    setHoveredId(noteId);
+    setHoveredId(target.id);
     setNoteMenu({
       x,
       y,
-      noteId,
+      target,
     });
   };
 
-  const handleOpenNoteMenu = (event: MouseEvent<HTMLElement>, noteId: string) => {
+  const handleOpenNoteMenu = (event: MouseEvent<HTMLElement>, target: ListItemRef) => {
     event.preventDefault();
     event.stopPropagation();
 
-    openNoteMenuAt(event.clientX, event.clientY, noteId, null);
+    openNoteMenuAt(event.clientX, event.clientY, target, null);
   };
 
   // Esc 关闭笔记菜单：焦点回到唤出它的笔记项（该项已被删除 / 移走时不处理）
@@ -1923,7 +1956,7 @@ export function MainWindow({
       openNote: () => void handleSelectNote(noteId),
       openNoteMenu: (anchor) => {
         const anchorPoint = getNoteMenuAnchor(anchor);
-        openNoteMenuAt(anchorPoint.x, anchorPoint.y, noteId, anchor);
+        openNoteMenuAt(anchorPoint.x, anchorPoint.y, { kind: "note", id: noteId }, anchor);
       },
     });
   };
@@ -1944,8 +1977,24 @@ export function MainWindow({
     }
   };
 
-  const handleNoteMenuAction = (action: NoteContextMenuAction) => {
-    const note = noteMenuTarget;
+  const handleNoteMenuAction = (action: NoteContextMenuAction | ExternalFileContextMenuAction) => {
+    const target = noteMenuTarget;
+    if (!target) return;
+
+    // 外部文件的菜单：move 进「移动到分类」子面板，remove 关菜单并移除打开记录
+    if (target.kind === "external") {
+      if (action === "move") {
+        setNoteMenuMode("move");
+        return;
+      }
+      if (action === "remove") {
+        setNoteMenuClosing(true);
+        void handleRemoveExternalFile(target.id);
+      }
+      return;
+    }
+
+    const note = noteMenuNote;
     if (!note) return;
 
     if (action === "export") {
@@ -1973,6 +2022,159 @@ export function MainWindow({
     }
   };
 
+  // 归类外部文件：只改对应关系，不调后端，落盘交给现有的打开记录 effect
+  const moveExternalFile = useCallback((id: string, category: string) => {
+    setExternalFiles((current) => {
+      const file = current.find((f) => f.id === id);
+      if (!file || file.category === category) return current;
+      return current.map((f) => (f.id === id ? { ...f, category } : f));
+    });
+  }, []);
+
+  // 「移动到分类」子面板的选择：按目标类型分给外部文件或笔记。
+  // 对外部文件来说，「未分类」就是回到顶层「外部文件」区
+  const handleMenuMove = (category: string) => {
+    const target = noteMenuTarget;
+    if (!target) return;
+    if (target.kind === "external") {
+      moveExternalFile(target.id, category);
+      setNoteMenuClosing(true);
+      return;
+    }
+    void handleMoveNote(target.id, category);
+  };
+
+  const getDragLabel = (item: ListItemRef): string => {
+    if (item.kind === "external") {
+      const file = externalFilesRef.current.find((f) => f.id === item.id);
+      return file?.title ?? item.id;
+    }
+    const note = notesRef.current.find((n) => n.id === item.id);
+    return note ? getDisplayTitle(note, t) : item.id;
+  };
+
+  const handleListDrop = useCallback(
+    (item: ListItemRef, zone: ListDropZone) => {
+      // 「外部文件」区只接外部文件（拖回来就是取消归类），笔记拖上去不做任何事
+      if (zone.kind === "externalRoot") {
+        if (item.kind === "external") moveExternalFile(item.id, "");
+        return;
+      }
+      const category = dropZoneCategory(zone);
+      if (item.kind === "external") {
+        moveExternalFile(item.id, category);
+        return;
+      }
+      void handleMoveNote(item.id, category);
+    },
+    [moveExternalFile, handleMoveNote],
+  );
+
+  const { listHandlers, dragItem, dragLabel, overZone, ghostRef } = useListDrag({
+    onDrop: handleListDrop,
+    getLabel: getDragLabel,
+  });
+
+  // 三处现有的高亮条件读的 dragOverCategory：分类落点给分类名，未分类区给 ""，其余为 null
+  const dragOverCategory = !overZone
+    ? null
+    : overZone.kind === "category"
+      ? overZone.category
+      : overZone.kind === "uncategorized"
+        ? ""
+        : null;
+  // 「外部文件」区只在拖的是外部文件时高亮，和 dragOverCategory 不同时成立
+  const dragOverExternalRoot = dragItem?.kind === "external" && overZone?.kind === "externalRoot";
+
+  // 外部文件条目在两处复用：顶层「外部文件」区与分类体内。
+  // variant 区分两种尺寸：顶层 rounded-xl，分类内和分类里的笔记对齐
+  const renderExternalFileItem = (file: ExternalFile, variant: "root" | "category") => {
+    const isSelected = file.id === selectedId;
+    const isHovered = file.id === hoveredId;
+    const isMissing = Boolean(file.missing);
+    const inCategory = variant === "category";
+
+    return (
+      <button
+        key={file.id}
+        data-external-file="true"
+        data-external-file-missing={isMissing ? "true" : undefined}
+        data-drag-kind="external"
+        data-drag-id={file.id}
+        onClick={() => void handleSelectExternalFile(file.id)}
+        onContextMenu={(event) => handleOpenNoteMenu(event, { kind: "external", id: file.id })}
+        onMouseEnter={() => setHoveredId(file.id)}
+        onMouseLeave={() => setHoveredId(null)}
+        className={`w-full text-left transition-all duration-[600ms] cursor-pointer group relative select-none ${
+          inCategory ? "rounded-lg mx-1 px-2.5 py-2" : "rounded-xl px-3 py-2.5"
+        } ${isSelected ? "bg-bamboo-mist/70" : isHovered ? "bg-paper-warm/70" : "bg-transparent"}`}
+        style={inCategory ? { width: "calc(100% - 8px)" } : undefined}
+      >
+        <div
+          className={`absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r-full bg-bamboo/60 transition-all duration-[600ms] ${
+            isSelected ? "h-5 opacity-100" : "h-0 opacity-0"
+          }`}
+        />
+
+        <div className="flex items-baseline justify-between mb-0.5">
+          <span
+            className={`text-[13px] font-display font-medium truncate pr-2 transition-colors flex items-center gap-1.5 ${
+              isSelected ? "text-bamboo" : "text-ink-soft"
+            } ${isMissing ? "opacity-50" : ""}`}
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="shrink-0 opacity-60"
+            >
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+            </svg>
+            {file.title}
+            {isMissing && (
+              <span className="shrink-0 text-[10px] leading-none px-1.5 py-0.5 rounded-full border border-paper-deep/60 text-ink-ghost font-body">
+                {t("main.externalFiles.missing", { defaultValue: "找不到" })}
+              </span>
+            )}
+          </span>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              handleRemoveExternalFile(file.id);
+            }}
+            className="opacity-0 group-hover:opacity-100 text-ink-ghost hover:text-red-400 transition-all p-0.5"
+            title={t("main.externalFiles.remove", {
+              defaultValue: "从列表移除",
+            })}
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            >
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors pl-[18px]">
+          {file.filePath}
+        </p>
+      </button>
+    );
+  };
+
   const handleCreateCategory = async () => {
     const name = categoryInputValue.trim();
     if (!name) {
@@ -1998,6 +2200,12 @@ export function MainWindow({
 
     try {
       await renameCategory(oldName, newName);
+      // 后端改名只管笔记：外部文件的归类跟着改成新名字，落盘交给打开记录 effect
+      setExternalFiles((current) =>
+        current.some((f) => f.category === oldName)
+          ? current.map((f) => (f.category === oldName ? { ...f, category: newName } : f))
+          : current,
+      );
       await refreshNotes();
       setRenamingCategory(null);
       setRenameCategoryValue("");
@@ -2009,6 +2217,12 @@ export function MainWindow({
   const handleDeleteCategory = async (name: string) => {
     try {
       await deleteCategory(name);
+      // 后端删除分类时把笔记移回未分类：外部文件的归类同样清空，回到「外部文件」区
+      setExternalFiles((current) =>
+        current.some((f) => f.category === name)
+          ? current.map((f) => (f.category === name ? { ...f, category: "" } : f))
+          : current,
+      );
       await refreshNotes();
       if (activeCategory === name) {
         setActiveCategory("");
@@ -2791,99 +3005,28 @@ export function MainWindow({
                 </div>
               )}
 
-              <div className="flex-1 overflow-y-auto px-2 pb-2" data-note-list="true">
+              <div
+                className="flex-1 overflow-y-auto px-2 pb-2"
+                data-note-list="true"
+                {...listHandlers}
+              >
                 <div className="space-y-0.5">
                   {externalFiles.length > 0 && (
-                    <>
-                      <div className="px-3 py-1.5 text-[10px] text-ink-ghost/50 font-mono tracking-wider uppercase">
+                    // 表头和条目都算落点：拖回这里就是取消归类。全部归类之后只剩表头，留着当落点
+                    <div className="space-y-0.5" data-drop-zone="external-root">
+                      <div
+                        className={`px-3 py-1.5 text-[10px] text-ink-ghost/50 font-mono tracking-wider uppercase transition-all duration-200 ${
+                          dragOverExternalRoot
+                            ? "bg-bamboo/15 border border-bamboo/40 ring-1 ring-bamboo/20"
+                            : ""
+                        }`}
+                      >
                         {t("main.externalFiles.title", { defaultValue: "外部文件" })}
                       </div>
-                      {externalFiles.map((file) => {
-                        const isSelected = file.id === selectedId;
-                        const isHovered = file.id === hoveredId;
-                        const isMissing = Boolean(file.missing);
-
-                        return (
-                          <button
-                            key={file.id}
-                            data-external-file="true"
-                            data-external-file-missing={isMissing ? "true" : undefined}
-                            onClick={() => void handleSelectExternalFile(file.id)}
-                            onMouseEnter={() => setHoveredId(file.id)}
-                            onMouseLeave={() => setHoveredId(null)}
-                            className={`w-full text-left rounded-xl px-3 py-2.5 transition-all duration-[600ms] cursor-pointer group relative ${
-                              isSelected
-                                ? "bg-bamboo-mist/70"
-                                : isHovered
-                                  ? "bg-paper-warm/70"
-                                  : "bg-transparent"
-                            }`}
-                          >
-                            <div
-                              className={`absolute left-0 top-1/2 -translate-y-1/2 w-[3px] rounded-r-full bg-bamboo/60 transition-all duration-[600ms] ${
-                                isSelected ? "h-5 opacity-100" : "h-0 opacity-0"
-                              }`}
-                            />
-
-                            <div className="flex items-baseline justify-between mb-0.5">
-                              <span
-                                className={`text-[13px] font-display font-medium truncate pr-2 transition-colors flex items-center gap-1.5 ${
-                                  isSelected ? "text-bamboo" : "text-ink-soft"
-                                } ${isMissing ? "opacity-50" : ""}`}
-                              >
-                                <svg
-                                  width="12"
-                                  height="12"
-                                  viewBox="0 0 24 24"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth="2"
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                  className="shrink-0 opacity-60"
-                                >
-                                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                                  <polyline points="14 2 14 8 20 8" />
-                                </svg>
-                                {file.title}
-                                {isMissing && (
-                                  <span className="shrink-0 text-[10px] leading-none px-1.5 py-0.5 rounded-full border border-paper-deep/60 text-ink-ghost font-body">
-                                    {t("main.externalFiles.missing", { defaultValue: "找不到" })}
-                                  </span>
-                                )}
-                              </span>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleRemoveExternalFile(file.id);
-                                }}
-                                className="opacity-0 group-hover:opacity-100 text-ink-ghost hover:text-red-400 transition-all p-0.5"
-                                title={t("main.externalFiles.remove", {
-                                  defaultValue: "从列表移除",
-                                })}
-                              >
-                                <svg
-                                  width="12"
-                                  height="12"
-                                  viewBox="0 0 24 24"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth="2"
-                                  strokeLinecap="round"
-                                >
-                                  <line x1="18" y1="6" x2="6" y2="18" />
-                                  <line x1="6" y1="6" x2="18" y2="18" />
-                                </svg>
-                              </button>
-                            </div>
-
-                            <p className="text-[11px] text-ink-ghost leading-relaxed line-clamp-2 group-hover:text-ink-faint transition-colors pl-[18px]">
-                              {file.filePath}
-                            </p>
-                          </button>
-                        );
-                      })}
-                    </>
+                      {uncategorizedExternalFiles.map((file) =>
+                        renderExternalFileItem(file, "root"),
+                      )}
+                    </div>
                   )}
 
                   {categoryGroups.map((group: CategoryGroup) => {
@@ -2891,25 +3034,10 @@ export function MainWindow({
                       return (
                         <div
                           key="__uncategorized__"
+                          data-drop-zone="uncategorized"
                           className={`rounded-lg transition-all duration-200 ${
                             dragOverCategory === "" ? "bg-bamboo/10 ring-1 ring-bamboo/20" : ""
                           }`}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            e.dataTransfer.dropEffect = "move";
-                            setDragOverCategory("");
-                          }}
-                          onDragLeave={(e) => {
-                            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                              setDragOverCategory(null);
-                            }
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            setDragOverCategory(null);
-                            const noteId = e.dataTransfer.getData("text/plain");
-                            if (noteId) void handleMoveNote(noteId, "");
-                          }}
                         >
                           {group.notes.map((note) => {
                             const isSelected = note.id === selectedId;
@@ -2919,17 +3047,16 @@ export function MainWindow({
                                 key={note.id}
                                 tabIndex={0}
                                 data-note-item="true"
-                                draggable
-                                onDragStart={(e) => {
-                                  e.dataTransfer.setData("text/plain", note.id);
-                                  e.dataTransfer.effectAllowed = "move";
-                                }}
+                                data-drag-kind="note"
+                                data-drag-id={note.id}
                                 onClick={() => void handleSelectNote(note.id)}
                                 onKeyDown={(e) => handleNoteKeyDown(e, note.id)}
-                                onContextMenu={(event) => handleOpenNoteMenu(event, note.id)}
+                                onContextMenu={(event) =>
+                                  handleOpenNoteMenu(event, { kind: "note", id: note.id })
+                                }
                                 onMouseEnter={() => setHoveredId(note.id)}
                                 onMouseLeave={() => setHoveredId(null)}
-                                className={`w-full text-left rounded-xl px-3 py-2.5 transition-colors duration-[600ms] cursor-pointer group relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bamboo/50 ${
+                                className={`w-full text-left rounded-xl px-3 py-2.5 transition-colors duration-[600ms] cursor-pointer group relative select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bamboo/50 ${
                                   isSelected
                                     ? "bg-bamboo-mist/70"
                                     : isHovered
@@ -2978,9 +3105,17 @@ export function MainWindow({
                     }
 
                     const isCollapsed = collapsedCategories.has(group.category);
+                    // 归入该分类的外部文件：显示在笔记前面，头部数量与「空文件夹」占位都把它算进去
+                    const groupExternalFiles = externalByCategory.get(group.category) ?? [];
 
                     return (
-                      <div key={group.category} className="px-2 mb-0.5">
+                      // 落点标记放在分组外层：一个属性同时覆盖分类头和分类体（含收起时的头部）
+                      <div
+                        key={group.category}
+                        className="px-2 mb-0.5"
+                        data-drop-zone="category"
+                        data-drop-category={group.category}
+                      >
                         <div
                           className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg group/cat cursor-pointer select-none transition-all duration-200 ${
                             dragOverCategory === group.category
@@ -3000,18 +3135,6 @@ export function MainWindow({
                             });
                             setCategoryMenuClosing(false);
                             setCategoryMenuConfirmDelete(false);
-                          }}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            e.dataTransfer.dropEffect = "move";
-                            setDragOverCategory(group.category);
-                          }}
-                          onDragLeave={() => setDragOverCategory(null)}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            setDragOverCategory(null);
-                            const noteId = e.dataTransfer.getData("text/plain");
-                            if (noteId) void handleMoveNote(noteId, group.category);
                           }}
                         >
                           <svg
@@ -3061,7 +3184,7 @@ export function MainWindow({
                             </span>
                           )}
                           <span className="text-[9px] text-bamboo/40 font-mono ml-auto shrink-0">
-                            {group.notes.length}
+                            {group.notes.length + groupExternalFiles.length}
                           </span>
                         </div>
 
@@ -3072,29 +3195,16 @@ export function MainWindow({
                           inert={isCollapsed}
                           data-category-collapsed={isCollapsed ? "true" : undefined}
                         >
-                          <div
-                            className="category-body-inner bg-bamboo/[0.03] border border-t-0 border-bamboo/10 rounded-b-lg pb-1 pt-1"
-                            onDragOver={(e) => {
-                              e.preventDefault();
-                              e.dataTransfer.dropEffect = "move";
-                              setDragOverCategory(group.category);
-                            }}
-                            onDragLeave={(e) => {
-                              if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                                setDragOverCategory(null);
-                              }
-                            }}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              setDragOverCategory(null);
-                              const noteId = e.dataTransfer.getData("text/plain");
-                              if (noteId) void handleMoveNote(noteId, group.category);
-                            }}
-                          >
+                          <div className="category-body-inner bg-bamboo/[0.03] border border-t-0 border-bamboo/10 rounded-b-lg pb-1 pt-1">
+                            {groupExternalFiles.map((file) =>
+                              renderExternalFileItem(file, "category"),
+                            )}
                             {group.notes.length === 0 ? (
-                              <div className="px-3 py-3 text-center text-[11px] text-ink-ghost/50">
-                                {t("main.category.emptyFolder", { defaultValue: "空文件夹" })}
-                              </div>
+                              groupExternalFiles.length === 0 ? (
+                                <div className="px-3 py-3 text-center text-[11px] text-ink-ghost/50">
+                                  {t("main.category.emptyFolder", { defaultValue: "空文件夹" })}
+                                </div>
+                              ) : null
                             ) : (
                               group.notes.map((note) => {
                                 const isSelected = note.id === selectedId;
@@ -3105,14 +3215,13 @@ export function MainWindow({
                                     key={note.id}
                                     tabIndex={0}
                                     data-note-item="true"
-                                    draggable
-                                    onDragStart={(e) => {
-                                      e.dataTransfer.setData("text/plain", note.id);
-                                      e.dataTransfer.effectAllowed = "move";
-                                    }}
+                                    data-drag-kind="note"
+                                    data-drag-id={note.id}
                                     onClick={() => void handleSelectNote(note.id)}
                                     onKeyDown={(e) => handleNoteKeyDown(e, note.id)}
-                                    onContextMenu={(event) => handleOpenNoteMenu(event, note.id)}
+                                    onContextMenu={(event) =>
+                                      handleOpenNoteMenu(event, { kind: "note", id: note.id })
+                                    }
                                     onMouseEnter={() => setHoveredId(note.id)}
                                     onMouseLeave={() => setHoveredId(null)}
                                     className={`w-full text-left rounded-lg mx-1 px-2.5 py-2 transition-colors duration-[600ms] cursor-pointer group relative focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bamboo/50 ${
@@ -3677,7 +3786,7 @@ export function MainWindow({
           </div>
         </div>
       </div>
-      {noteMenu && noteMenuTarget && (
+      {noteMenu && (noteMenuNote || noteMenuExternalFile) && (
         <div
           ref={noteMenuRef}
           role="menu"
@@ -3698,20 +3807,22 @@ export function MainWindow({
         >
           {noteMenuMode === "main" ? (
             <div key="main" className="animate-menu-slide-right">
-              {noteContextMenuItems.map((item, index) => (
-                <button
-                  key={item.action}
-                  role="menuitem"
-                  onClick={() => handleNoteMenuAction(item.action)}
-                  className={`w-full flex items-center justify-between px-3 py-1.5 text-[12px] font-body transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-bamboo/50 ${
-                    item.tone === "danger"
-                      ? "text-red-400 hover:bg-danger-bg hover:text-red-500"
-                      : "text-ink-soft hover:bg-bamboo-mist/60 hover:text-bamboo"
-                  } ${index > 0 ? "border-t border-paper-deep/20" : ""}`}
-                >
-                  <span>{item.label}</span>
-                </button>
-              ))}
+              {(noteMenuExternalFile ? externalFileContextMenuItems : noteContextMenuItems).map(
+                (item, index) => (
+                  <button
+                    key={item.action}
+                    role="menuitem"
+                    onClick={() => handleNoteMenuAction(item.action)}
+                    className={`w-full flex items-center justify-between px-3 py-1.5 text-[12px] font-body transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-bamboo/50 ${
+                      item.tone === "danger"
+                        ? "text-red-400 hover:bg-danger-bg hover:text-red-500"
+                        : "text-ink-soft hover:bg-bamboo-mist/60 hover:text-bamboo"
+                    } ${index > 0 ? "border-t border-paper-deep/20" : ""}`}
+                  >
+                    <span>{item.label}</span>
+                  </button>
+                ),
+              )}
             </div>
           ) : (
             <div key="move" className="animate-menu-slide-left">
@@ -3736,7 +3847,7 @@ export function MainWindow({
               </button>
               <button
                 role="menuitem"
-                onClick={() => void handleMoveNote(noteMenuTarget.id, "")}
+                onClick={() => handleMenuMove("")}
                 className="w-full text-left px-3 py-1.5 text-[12px] font-body text-ink-soft hover:bg-bamboo-mist/60 hover:text-bamboo transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-bamboo/50"
               >
                 {t("main.category.uncategorized", { defaultValue: "未分类" })}
@@ -3745,7 +3856,7 @@ export function MainWindow({
                 <button
                   key={cat}
                   role="menuitem"
-                  onClick={() => void handleMoveNote(noteMenuTarget.id, cat)}
+                  onClick={() => handleMenuMove(cat)}
                   className="w-full text-left px-3 py-1.5 text-[12px] font-body text-ink-soft hover:bg-bamboo-mist/60 hover:text-bamboo transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-bamboo/50"
                 >
                   {cat}
@@ -3827,6 +3938,17 @@ export function MainWindow({
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* 拖拽浮层：位置由 useListDrag 直接改 style（初始放在视口外，首个 pointermove 才落位） */}
+      {dragItem && (
+        <div
+          ref={ghostRef}
+          className="pointer-events-none fixed left-0 top-0 z-[10000] max-w-[260px] truncate rounded-lg border border-bamboo/30 bg-cloud/95 px-3 py-1.5 text-[12px] font-body text-ink-soft shadow-lg"
+          style={{ transform: "translate(-9999px, -9999px)" }}
+        >
+          {dragLabel}
         </div>
       )}
     </div>

@@ -48,6 +48,8 @@ export interface CategoryGroup {
 export function groupNotesByCategory(
   notes: NoteMetadata[],
   allCategories: string[] = [],
+  // 分类名到「笔记以外的条目数」（外部文件）：笔记为 0 但外部文件不为 0 的分类不算空
+  extraCounts: ReadonlyMap<string, number> = new Map(),
 ): CategoryGroup[] {
   const groups = new Map<string, NoteMetadata[]>();
 
@@ -78,8 +80,8 @@ export function groupNotesByCategory(
   result.sort((a, b) => {
     if (!a.category) return 1;
     if (!b.category) return -1;
-    const aEmpty = a.notes.length === 0;
-    const bEmpty = b.notes.length === 0;
+    const aEmpty = a.notes.length === 0 && (extraCounts.get(a.category) ?? 0) === 0;
+    const bEmpty = b.notes.length === 0 && (extraCounts.get(b.category) ?? 0) === 0;
     if (aEmpty && !bEmpty) return -1;
     if (!aEmpty && bEmpty) return 1;
     return a.category.localeCompare(b.category);
